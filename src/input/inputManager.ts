@@ -1,6 +1,15 @@
 import { Vec3 } from '../types/gameTypes';
 import { cloneV3 } from '../physics/vec3';
 
+export type VirtualHoldButton = 'left' | 'right' | 'curve' | 'flow';
+export type VirtualPulseAction =
+  | 'jump'
+  | 'dive'
+  | 'overdrive'
+  | 'cancelCharge'
+  | 'serve'
+  | 'feed';
+
 export interface InputSnapshot {
   moveX: number;
   moveZ: number;
@@ -25,6 +34,10 @@ export interface InputSnapshot {
   pointerNdcX: number;
   pointerNdcY: number;
   hasPointerMoved: boolean;
+  virtualAimActive?: boolean;
+  virtualAimX?: number;
+  virtualAimForward?: number;
+  isTouchInputMode?: boolean;
 }
 
 const DEFAULT_AIM: Vec3 = { x: 0, y: 0, z: -1 };
@@ -66,6 +79,88 @@ export function computeAimDirection(
     return cloneV3(DEFAULT_AIM);
   }
   return { x: nx / len, y: 0, z: nz / len };
+}
+
+export interface MobileAimParams {
+  actorPos: Vec3;
+  cameraForwardXZ: Vec3;
+  cameraRightXZ: Vec3;
+  virtualAimActive: boolean;
+  virtualAimX: number;
+  virtualAimForward: number;
+  moveX: number;
+  isServe: boolean;
+  serveTargetSignX: number;
+  isNorthSide: boolean;
+  maxAngleFromForwardRad?: number;
+}
+
+/**
+ * 纯函数：手机双拇指触控模式下的智能水平瞄准方向解算：
+ * - 按住出球键拖动瞄准时，按当前摄像机水平基向量实时输出高精度出球方向；
+ * - 发球未手动拖动时，自动对准合法对角发球区中心，杜绝手机端无鼠标导致的发球出界；
+ * - 对拉中未拖动出球键时，自然融合左摇杆横移倾向与回中修正，保证点击即出好球且能微调斜线。
+ */
+export function computeMobileTouchAimDirection(params: MobileAimParams): Vec3 {
+  const maxRad = params.maxAngleFromForwardRad ?? (66 * Math.PI) / 180;
+  const fwdX = params.cameraForwardXZ.x;
+  const fwdZ = params.cameraForwardXZ.z;
+  const rightX = params.cameraRightXZ.x;
+  const rightZ = params.cameraRightXZ.z;
+
+  const normalizeClampedForward = (rawX: number, rawZ: number): Vec3 => {
+    const rawLen = Math.hypot(rawX, rawZ);
+    if (rawLen < 1e-5) {
+      return { x: fwdX, y: 0, z: fwdZ };
+    }
+    const nx = rawX / rawLen;
+    const nz = rawZ / rawLen;
+    const fwdDot = nx * fwdX + nz * fwdZ;
+    const rightDot = nx * rightX + nz * rightZ;
+    const minFwdDot = Math.cos(maxRad);
+    if (fwdDot >= minFwdDot) {
+      return { x: nx, y: 0, z: nz };
+    }
+    const signR = rightDot >= 0 ? 1 : -1;
+    const clampedRight = signR * Math.sin(maxRad);
+    const clampedFwd = minFwdDot;
+    const fx = rightX * clampedRight + fwdX * clampedFwd;
+    const fz = rightZ * clampedRight + fwdZ * clampedFwd;
+    const fl = Math.hypot(fx, fz) || 1;
+    return { x: fx / fl, y: 0, z: fz / fl };
+  };
+
+  if (params.virtualAimActive) {
+    const aimRight = Math.max(-1.25, Math.min(1.25, params.virtualAimX));
+    const aimFwd = Math.max(0.32, Math.min(1.25, params.virtualAimForward));
+    return normalizeClampedForward(
+      rightX * aimRight + fwdX * aimFwd,
+      rightZ * aimRight + fwdZ * aimFwd,
+    );
+  }
+
+  if (params.isServe) {
+    const targetSign = params.serveTargetSignX >= 0 ? 1 : -1;
+    const targetX = targetSign * 1.48;
+    const targetZ = params.isNorthSide ? 4.4 : -4.4;
+    return normalizeClampedForward(
+      targetX - params.actorPos.x,
+      targetZ - params.actorPos.z,
+    );
+  }
+
+  // 对拉默认瞄准：结合左摇杆横向意图与边线安全回收，轻点即稳健过网
+  const courtCenterBiasX = params.isNorthSide
+    ? params.actorPos.x * 0.11
+    : -params.actorPos.x * 0.11;
+  const steerRight = Math.max(
+    -0.82,
+    Math.min(0.82, params.moveX * 0.58 + courtCenterBiasX),
+  );
+  return normalizeClampedForward(
+    rightX * steerRight + fwdX * 1.0,
+    rightZ * steerRight + fwdZ * 1.0,
+  );
 }
 
 /**
@@ -203,6 +298,19 @@ export class InputManager {
   private pointerNdcY = 0;
   private hasPointerMoved = false;
 
+  // 手机触控虚拟手柄状态
+  private touchControlsEnabled = false;
+  private virtualMoveX = 0;
+  private virtualMoveZ = 0;
+  private virtualSprint = false;
+  private virtualLeftDown = false;
+  private virtualRightDown = false;
+  private virtualCurveDown = false;
+  private virtualFlowDown = false;
+  private virtualAimActive = false;
+  private virtualAimX = 0;
+  private virtualAimForward = 1;
+
   private readonly targetElement: HTMLElement;
   private readonly onBlurAutoPause?: () => void;
 
@@ -289,6 +397,18 @@ export class InputManager {
   }
 
   private readonly handlePointerMove = (e: PointerEvent): void => {
+    if (this.touchControlsEnabled && e.pointerType === 'touch') {
+      if (e.target === this.targetElement) {
+        const rect = this.targetElement.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          this.pointerNdcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          this.pointerNdcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          this.hasPointerMoved = true;
+        }
+      }
+      return;
+    }
+
     this.syncButtonsFromMask(e.buttons);
 
     const rect = this.targetElement.getBoundingClientRect();
@@ -304,6 +424,11 @@ export class InputManager {
       this.pointerNdcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       this.pointerNdcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       this.hasPointerMoved = true;
+    }
+
+    // 手机虚拟手柄启用时，画布上的触控仅用于指点瞄准，绝不误触发鼠标左键蓄力
+    if (this.touchControlsEnabled && e.pointerType === 'touch') {
+      return;
     }
 
     const bit =
@@ -345,6 +470,9 @@ export class InputManager {
   };
 
   private readonly handlePointerUp = (e: PointerEvent): void => {
+    if (this.touchControlsEnabled && e.pointerType === 'touch') {
+      return;
+    }
     const clearBit =
       e.button === 0
         ? 1
@@ -411,8 +539,99 @@ export class InputManager {
     this.targetElement.addEventListener('pointerdown', this.handlePointerDown);
   }
 
+  public setTouchControlsEnabled(enabled: boolean): void {
+    this.touchControlsEnabled = enabled;
+    if (!enabled) {
+      this.clearVirtualInputs();
+    }
+  }
+
+  public setVirtualMove(moveX: number, moveZ: number, sprint: boolean): void {
+    const len = Math.hypot(moveX, moveZ);
+    if (len < 0.06) {
+      this.virtualMoveX = 0;
+      this.virtualMoveZ = 0;
+      this.virtualSprint = false;
+      return;
+    }
+    const clampedLen = Math.min(1, len);
+    this.virtualMoveX = (moveX / len) * clampedLen;
+    this.virtualMoveZ = (moveZ / len) * clampedLen;
+    this.virtualSprint = sprint;
+  }
+
+  public setVirtualButton(btn: VirtualHoldButton, down: boolean): void {
+    if (down) {
+      this.suppressHoldUntilRelease = false;
+    }
+    if (btn === 'left') {
+      if (down && !this.virtualLeftDown) this.justPressedLeft = true;
+      this.virtualLeftDown = down;
+    } else if (btn === 'right') {
+      if (down && !this.virtualRightDown) this.justPressedRight = true;
+      this.virtualRightDown = down;
+    } else if (btn === 'curve') {
+      if (down && !this.virtualCurveDown) this.justPressedCurve = true;
+      this.virtualCurveDown = down;
+    } else if (btn === 'flow') {
+      this.virtualFlowDown = down;
+    }
+  }
+
+  public triggerVirtualAction(action: VirtualPulseAction): void {
+    switch (action) {
+      case 'jump':
+        this.justPressedJump = true;
+        break;
+      case 'dive':
+        this.justPressedDive = true;
+        break;
+      case 'overdrive':
+        this.justPressedOverdrive = true;
+        break;
+      case 'cancelCharge':
+        this.justPressedCancelCharge = true;
+        this.virtualLeftDown = false;
+        this.virtualRightDown = false;
+        this.virtualCurveDown = false;
+        this.virtualAimActive = false;
+        break;
+      case 'serve':
+        this.justPressedServe = true;
+        break;
+      case 'feed':
+        this.justPressedFeed = true;
+        break;
+    }
+  }
+
+  public setVirtualAim(aimX: number, aimForward = 1): void {
+    this.virtualAimActive = true;
+    this.virtualAimX = aimX;
+    this.virtualAimForward = aimForward;
+    this.hasPointerMoved = false;
+  }
+
+  public clearVirtualAim(): void {
+    this.virtualAimActive = false;
+  }
+
+  public clearVirtualInputs(): void {
+    this.virtualMoveX = 0;
+    this.virtualMoveZ = 0;
+    this.virtualSprint = false;
+    this.virtualLeftDown = false;
+    this.virtualRightDown = false;
+    this.virtualCurveDown = false;
+    this.virtualFlowDown = false;
+    this.virtualAimActive = false;
+    this.virtualAimX = 0;
+    this.virtualAimForward = 1;
+  }
+
   public clearAll(): void {
     this.keys.clear();
+    this.clearVirtualInputs();
     this.mouseButtonsMask = 0;
     this.chordLatched = false;
     this.suppressHoldUntilRelease = false;
@@ -435,25 +654,35 @@ export class InputManager {
   }
 
   public pollSnapshot(): InputSnapshot {
-    const moveX =
+    const keyMoveX =
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
-    const moveZ =
+    const keyMoveZ =
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
+    const moveX = keyMoveX !== 0 ? keyMoveX : this.virtualMoveX;
+    const moveZ = keyMoveZ !== 0 ? keyMoveZ : this.virtualMoveZ;
     const sprint =
-      this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      this.keys.has('ShiftLeft') ||
+      this.keys.has('ShiftRight') ||
+      this.virtualSprint;
     const chordCurve = this.chordLatched || (this.leftDown && this.rightDown);
     const curveDown =
-      this.keys.has('KeyC') || this.sideMouseCurveDown || chordCurve;
-    const flowDown = this.keys.has('KeyE');
+      this.keys.has('KeyC') ||
+      this.sideMouseCurveDown ||
+      chordCurve ||
+      this.virtualCurveDown;
+    const flowDown = this.keys.has('KeyE') || this.virtualFlowDown;
+    const resolvedLeftDown = (this.leftDown && !chordCurve) || this.virtualLeftDown;
+    const resolvedRightDown =
+      (this.rightDown && !chordCurve) || this.virtualRightDown;
 
     const snapshot: InputSnapshot = {
       moveX,
       moveZ,
       sprint,
-      leftDown: this.leftDown && !chordCurve,
-      rightDown: this.rightDown && !chordCurve,
+      leftDown: resolvedLeftDown,
+      rightDown: resolvedRightDown,
       curveDown,
       flowDown,
       justPressedLeft: this.justPressedLeft && !chordCurve,
@@ -472,6 +701,10 @@ export class InputManager {
       pointerNdcX: this.pointerNdcX,
       pointerNdcY: this.pointerNdcY,
       hasPointerMoved: this.hasPointerMoved,
+      virtualAimActive: this.virtualAimActive,
+      virtualAimX: this.virtualAimX,
+      virtualAimForward: this.virtualAimForward,
+      isTouchInputMode: this.touchControlsEnabled,
     };
 
     this.justPressedLeft = false;

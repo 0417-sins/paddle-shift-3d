@@ -5,11 +5,14 @@ import {
   getSignaturePaddleProfile,
 } from '../config/rosterConfig';
 import {
+  GlbLoadPriority,
   NormalizedCharacterAsset,
   buildNormalizedCharacterAsset,
   buildNormalizedPaddleAsset,
   disposeObject3DResources,
+  fetchCachedGlbBuffer,
   parseGlbBuffer,
+  resolveModelUrl,
 } from '../render/gltfModelAdapter';
 import {
   applyTennisPoseToAsset,
@@ -36,52 +39,35 @@ export interface BuiltShowcaseEntry {
   isHover: boolean;
 }
 
-// 模块级 GLB 字节与已解析 3D 模型双层缓存：彻底消除切英雄时的主线程卡顿与 2D 图片闪断！
-const glbBufferCache = new Map<string, Promise<ArrayBuffer | null>>();
+// 复用全局共享 GLB 字节缓存与已解析 3D 展示台模型双层缓存：彻底消除切英雄/进实战重复下载与 UI 图片带宽抢占！
+export { fetchCachedGlbBuffer, resolveModelUrl };
 const builtShowcaseCache = new Map<CharacterId, Promise<BuiltShowcaseEntry | null>>();
-
-function resolveModelUrl(filename: string): string {
-  const base =
-    (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ??
-    '/';
-  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
-  return `${normalizedBase}models/${filename}`;
-}
-
-export function fetchCachedGlbBuffer(url: string): Promise<ArrayBuffer | null> {
-  const hit = glbBufferCache.get(url);
-  if (hit) return hit;
-  const task = (async () => {
-    try {
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      const buf = await res.arrayBuffer();
-      if (buf.byteLength < 12) return null;
-      const magic = new DataView(buf).getUint32(0, true);
-      if (magic !== 0x46546c67) return null;
-      return buf;
-    } catch {
-      return null;
-    }
-  })();
-  glbBufferCache.set(url, task);
-  return task;
-}
 
 /**
  * 获取或首次解析缓存好的 3D 角色+专属球拍组装件（供 3D 展示台与 3D 球员通道跑步进场共同秒级复用）
  */
 export function getOrBuildShowcaseEntry(
   charId: CharacterId,
+  priority: GlbLoadPriority = 'high',
 ): Promise<BuiltShowcaseEntry | null> {
-  const hit = builtShowcaseCache.get(charId);
-  if (hit) return hit;
-
   const charProf = getCharacterProfile(charId);
+  const hit = builtShowcaseCache.get(charId);
+  if (hit) {
+    if (priority === 'high') {
+      // 若此前在后台以低优排队预热，用户点中时立即提升底层 GLB 下载优先级
+      void fetchCachedGlbBuffer(resolveModelUrl(charProf.glbFileName), 'high');
+      void fetchCachedGlbBuffer(
+        resolveModelUrl(`paddle_${charId}.glb`),
+        'high',
+      );
+    }
+    return hit;
+  }
+
   const task = (async (): Promise<BuiltShowcaseEntry | null> => {
     const [charBuf, paddleBuf] = await Promise.all([
-      fetchCachedGlbBuffer(resolveModelUrl(`${charId}.glb`)),
-      fetchCachedGlbBuffer(resolveModelUrl(`paddle_${charId}.glb`)),
+      fetchCachedGlbBuffer(resolveModelUrl(charProf.glbFileName), priority),
+      fetchCachedGlbBuffer(resolveModelUrl(`paddle_${charId}.glb`), priority),
     ]);
     if (!charBuf) return null;
     try {
@@ -106,16 +92,33 @@ export function getOrBuildShowcaseEntry(
     } catch {
       return null;
     }
-  })();
+  })().then((res) => {
+    if (!res) {
+      // 偶发断网失败绝不永久锁死缓存，允许下次点击自动重试恢复
+      builtShowcaseCache.delete(charId);
+    }
+    return res;
+  });
 
   builtShowcaseCache.set(charId, task);
   return task;
 }
 
 let prewarmQueueRunning = false;
+let prewarmTimerId: number | null = null;
 const prewarmQueue: CharacterId[] = [];
 
-/** 在浏览器空闲间隙错峰预解析其余角色 3D 建模，彻底避免点击瞬间卡顿 */
+/** 离开选人/赛程/图鉴页或正式启动对局时立即清空后台角色预热队列，绝不在通道进场或实战中抢占带宽与主线程算力 */
+export function cancelShowcasePrewarm(): void {
+  prewarmQueue.length = 0;
+  prewarmQueueRunning = false;
+  if (prewarmTimerId !== null && typeof window !== 'undefined') {
+    window.clearTimeout(prewarmTimerId);
+    prewarmTimerId = null;
+  }
+}
+
+/** 在浏览器空闲间隙以低优先级错峰预解析其余角色 3D 建模，全程让路给 UI 贴图与当前主角色 */
 export function prewarmShowcaseModels(ids: ReadonlyArray<CharacterId>): void {
   if (typeof window === 'undefined') return;
   for (const id of ids) {
@@ -127,16 +130,19 @@ export function prewarmShowcaseModels(ids: ReadonlyArray<CharacterId>): void {
   prewarmQueueRunning = true;
 
   const pump = () => {
+    prewarmTimerId = null;
+    if (!prewarmQueueRunning) return;
     const nextId = prewarmQueue.shift();
     if (!nextId) {
       prewarmQueueRunning = false;
       return;
     }
-    void getOrBuildShowcaseEntry(nextId).finally(() => {
-      window.setTimeout(pump, 140);
+    void getOrBuildShowcaseEntry(nextId, 'low').finally(() => {
+      if (!prewarmQueueRunning) return;
+      prewarmTimerId = window.setTimeout(pump, 240);
     });
   };
-  window.setTimeout(pump, 260);
+  prewarmTimerId = window.setTimeout(pump, 360);
 }
 
 interface FloatingSpark {
@@ -215,7 +221,14 @@ export const CharacterTurntable3D: React.FC<CharacterTurntable3DProps> = ({
       return;
     }
 
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    const isMobileCap =
+      typeof window !== 'undefined' &&
+      ((typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches) ||
+        window.innerWidth <= 900);
+    renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, isMobileCap ? 1.25 : 1.5),
+    );
     renderer.setClearColor(0x000000, 0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -407,8 +420,11 @@ export const CharacterTurntable3D: React.FC<CharacterTurntable3DProps> = ({
     const syncSize = () => {
       const w = Math.max(120, host.clientWidth || 260);
       const h = Math.max(140, host.clientHeight || 240);
+      const aspect = w / h;
       renderer.setSize(w, h, false);
-      camera.aspect = w / h;
+      camera.aspect = aspect;
+      camera.fov =
+        aspect < 0.9 ? Math.min(43, 34 + (0.9 - aspect) * 16) : 34;
       camera.updateProjectionMatrix();
     };
     syncSize();
@@ -488,6 +504,7 @@ export const CharacterTurntable3D: React.FC<CharacterTurntable3DProps> = ({
 
     return () => {
       cancelAnimationFrame(rafId);
+      cancelShowcasePrewarm();
       resizeObserver?.disconnect();
       // 仅摘除缓存角色与球拍节点，绝不销毁缓存几何体与贴图，供下次秒级复用！
       if (rt.handPaddleMount.parent) {

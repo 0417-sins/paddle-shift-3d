@@ -2024,7 +2024,7 @@ export class PlayerRenderer {
     );
 
     this.charDefaultHover = charProfile.isHover;
-    if (this.hoverOverride === null && !this.customAsset) {
+    if (this.hoverOverride === null) {
       this.hoverMode = charProfile.isHover;
     }
     this.hoverCushionRing.visible = this.hoverMode;
@@ -2101,6 +2101,13 @@ export class PlayerRenderer {
     this.hoverCushionRing.visible = enabled;
   }
 
+  /** 解除实验工坊手动磁浮覆盖，使悬浮模式严格跟随当前官方角色的 isHover 设定 */
+  public clearHoverOverride(): void {
+    this.hoverOverride = null;
+    this.hoverMode = this.charDefaultHover;
+    this.hoverCushionRing.visible = this.hoverMode;
+  }
+
   public setCustomPaddleGroup(paddleObj: THREE.Group | null): void {
     for (const prev of this.customPaddleSlot.children) {
       if (prev !== paddleObj) {
@@ -2128,6 +2135,10 @@ export class PlayerRenderer {
 
   public hasCustomCharacter(): boolean {
     return this.customAsset !== null;
+  }
+
+  public hasCustomPaddle(): boolean {
+    return this.customPaddleSlot.children.length > 0;
   }
 
   public setVisible(visible: boolean): void {

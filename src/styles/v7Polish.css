@@ -130,6 +130,16 @@ small,
   animation: v7EmblemFloat 3.4s ease-in-out infinite;
 }
 
+.title-emblem-wrap.is-master-logo-lockup {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 0;
+  filter:
+    drop-shadow(0 20px 34px rgba(5, 22, 68, 0.5))
+    drop-shadow(0 4px 14px rgba(255, 198, 58, 0.24));
+}
+
 .title-emblem-wrap::after {
   content: '';
   position: absolute;
@@ -140,21 +150,42 @@ small,
   z-index: -1;
 }
 
+.title-emblem-wrap.is-master-logo-lockup::after {
+  inset: 10% 8% 12% 8%;
+  background: radial-gradient(
+    ellipse at 50% 48%,
+    rgba(255, 234, 128, 0.52) 0%,
+    rgba(0, 212, 255, 0.28) 46%,
+    transparent 74%
+  );
+  filter: blur(22px);
+}
+
 .title-emblem-img {
   width: clamp(138px, 16vw, 194px) !important;
   height: auto !important;
 }
 
-/* 雕塑级 Q 萌立体艺术字标题（彻底告别呆板 AI 平字） */
+.title-emblem-img.is-master-logo-img {
+  width: clamp(340px, 39vw, 528px) !important;
+  max-height: clamp(244px, 47vh, 396px) !important;
+  height: auto !important;
+  object-fit: contain !important;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* 雕塑级皇冠破界一体式立体主标志标题 */
 .title-minimal-logo.is-sculpted-v7 {
   position: relative;
   margin: 0;
   padding: 0;
   line-height: 1;
   background: none !important;
+  -webkit-text-fill-color: initial !important;
   -webkit-text-stroke: 0 !important;
   text-shadow: none !important;
-  filter: drop-shadow(0 14px 26px rgba(10, 36, 96, 0.38));
+  filter: none;
 }
 
 .title-minimal-logo.is-sculpted-v7::before,

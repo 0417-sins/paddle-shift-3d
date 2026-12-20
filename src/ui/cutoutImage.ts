@@ -2,6 +2,82 @@ import React, { useEffect, useState } from 'react';
 
 const cutoutCache = new Map<string, string>();
 const inflightCache = new Map<string, Promise<string>>();
+const sharedImageCache = new Map<string, HTMLImageElement>();
+const sharedImageInflight = new Map<string, Promise<HTMLImageElement | null>>();
+
+function isCrossOriginUrl(src: string): boolean {
+  if (!src || src.startsWith('data:') || src.startsWith('blob:')) return false;
+  if (!/^https?:\/\//i.test(src)) return false;
+  if (typeof window === 'undefined' || !window.location?.origin) return false;
+  try {
+    return new URL(src, window.location.origin).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 全局统一 UI 贴图加载与内存复用通道（供 preloadUiTextures 与 CutoutImg 共用）：
+ * 同源贴图严格保持默认 no-cors 请求模式，100% 命中 <link rel="preload"> 与原生 <img> 缓存，彻底杜绝跨域模式不一致导致的 3~4 倍重复下载！
+ */
+export function loadSharedImageElement(
+  src: string,
+  maxRetries = 3,
+  fetchPriority: 'high' | 'low' | 'auto' = 'auto',
+): Promise<HTMLImageElement | null> {
+  if (
+    !src ||
+    typeof window === 'undefined' ||
+    typeof Image === 'undefined'
+  ) {
+    return Promise.resolve(null);
+  }
+  const cleanKey = src;
+  const hit = sharedImageCache.get(cleanKey);
+  if (hit) {
+    return Promise.resolve(hit);
+  }
+  const inflight = sharedImageInflight.get(cleanKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const task = new Promise<HTMLImageElement | null>((resolve) => {
+    let attempt = 0;
+    const crossOriginNeeded = isCrossOriginUrl(src);
+    const tryLoad = () => {
+      const img = new Image();
+      if (crossOriginNeeded) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.decoding = 'async';
+      if (fetchPriority !== 'auto' && 'fetchPriority' in img) {
+        (img as HTMLImageElement & { fetchPriority?: string }).fetchPriority =
+          fetchPriority;
+      }
+      img.onload = () => {
+        sharedImageCache.set(cleanKey, img);
+        resolve(img);
+      };
+      img.onerror = () => {
+        attempt += 1;
+        if (attempt <= maxRetries) {
+          window.setTimeout(tryLoad, 420 * attempt);
+        } else {
+          resolve(null);
+        }
+      };
+      const sep = src.includes('?') ? '&' : '?';
+      img.src = attempt === 0 ? src : `${src}${sep}_r=${attempt}`;
+    };
+    tryLoad();
+  }).finally(() => {
+    sharedImageInflight.delete(cleanKey);
+  });
+
+  sharedImageInflight.set(cleanKey, task);
+  return task;
+}
 
 interface QueueEntry {
   src: string;
@@ -366,68 +442,53 @@ export function removeConnectedWhiteBackdrop(
   return { clearedRatio, applied: true };
 }
 
-function executeCutoutWork(src: string): Promise<string> {
-  return new Promise<string>((resolve) => {
-    let attempt = 0;
-    const maxRetries = 2;
+async function executeCutoutWork(
+  src: string,
+  highPriority = true,
+): Promise<string> {
+  const img = await loadSharedImageElement(
+    src,
+    2,
+    highPriority ? 'high' : 'auto',
+  );
+  if (!img) {
+    // 不把失败地址写入永久缓存，允许下次渲染重新尝试加载
+    return src;
+  }
+  try {
+    const maxDim = 540;
+    const scale = Math.min(
+      1,
+      maxDim / Math.max(1, img.naturalWidth, img.naturalHeight),
+    );
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
 
-    const tryLoad = () => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.decoding = 'async';
-      img.onload = () => {
-        try {
-          const maxDim = 540;
-          const scale = Math.min(
-            1,
-            maxDim / Math.max(1, img.naturalWidth, img.naturalHeight),
-          );
-          const w = Math.max(1, Math.round(img.naturalWidth * scale));
-          const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      cutoutCache.set(src, src);
+      return src;
+    }
 
-          const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (!ctx) {
-            cutoutCache.set(src, src);
-            resolve(src);
-            return;
-          }
+    ctx.drawImage(img, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const res = removeConnectedWhiteBackdrop(imgData.data, w, h);
+    if (!res.applied) {
+      cutoutCache.set(src, src);
+      return src;
+    }
 
-          ctx.drawImage(img, 0, 0, w, h);
-          const imgData = ctx.getImageData(0, 0, w, h);
-          const res = removeConnectedWhiteBackdrop(imgData.data, w, h);
-          if (!res.applied) {
-            cutoutCache.set(src, src);
-            resolve(src);
-            return;
-          }
-
-          ctx.putImageData(imgData, 0, 0);
-          const dataUrl = canvas.toDataURL('image/png');
-          cutoutCache.set(src, dataUrl);
-          resolve(dataUrl);
-        } catch {
-          cutoutCache.set(src, src);
-          resolve(src);
-        }
-      };
-      img.onerror = () => {
-        attempt += 1;
-        if (attempt <= maxRetries && typeof window !== 'undefined') {
-          window.setTimeout(tryLoad, 420 * attempt);
-          return;
-        }
-        // 不把失败地址写入永久缓存，允许下次渲染重新尝试加载
-        resolve(src);
-      };
-      const sep = src.includes('?') ? '&' : '?';
-      img.src = attempt === 0 ? src : `${src}${sep}_r=${attempt}`;
-    };
-
-    tryLoad();
-  });
+    ctx.putImageData(imgData, 0, 0);
+    const dataUrl = canvas.toDataURL('image/png');
+    cutoutCache.set(src, dataUrl);
+    return dataUrl;
+  } catch {
+    cutoutCache.set(src, src);
+    return src;
+  }
 }
 
 function pumpCutoutQueue(): void {
@@ -442,7 +503,7 @@ function pumpCutoutQueue(): void {
 
     const entry = next;
     activeWorkers += 1;
-    void executeCutoutWork(entry.src).then((out) => {
+    void executeCutoutWork(entry.src, entry.highPriority).then((out) => {
       activeWorkers -= 1;
       inflightCache.delete(entry.src);
       entry.resolve(out);

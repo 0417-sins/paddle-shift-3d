@@ -101,7 +101,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => setTab('controls')}
             onMouseEnter={onHoverSound}
           >
-            <span>键鼠操控说明</span>
+            <span>操控说明</span>
           </button>
           <button
             type="button"
@@ -266,11 +266,67 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span>{cameraLabel} ↻</span>
                 </button>
               </div>
+
+              <div className="pop-setting-row">
+                <div>
+                  <strong>手机触控虚拟手柄</strong>
+                  <small>自动在手机与平板触控屏开启，也可手动强制显示或关闭</small>
+                </div>
+                <div className="pop-touch-mode-pills" role="group" aria-label="手机触控虚拟手柄开关">
+                  {(
+                    [
+                      { id: 'auto', label: '自动' },
+                      { id: 'on', label: '常显' },
+                      { id: 'off', label: '关闭' },
+                    ] as const
+                  ).map((opt) => {
+                    const currentMode = settings.touchControlsMode ?? 'auto';
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`ptm-pill ${currentMode === opt.id ? 'active' : ''}`}
+                        onClick={() =>
+                          onUpdateSettings({ touchControlsMode: opt.id })
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           )}
 
           {tab === 'controls' && (
-            <div className="pop-keymap-grid">
+            <div className="pop-controls-guide-wrap">
+              <div className="pop-controls-section-head">手机触控双拇指操控（横竖屏自适应）</div>
+              <div className="pop-keymap-grid mobile-guide-grid">
+                <div className="pop-keymap-tile">
+                  <span className="toy-keycap">左下虚拟摇杆</span>
+                  <strong>360° 走位 · 推满外圈自动冲刺</strong>
+                  <small>左下区域随落随现摇杆，轻推微调站稳，推至发光外圈自动加速冲刺</small>
+                </div>
+                <div className="pop-keymap-tile">
+                  <span className="toy-keycap">按住「抽/扣」拖动松手</span>
+                  <strong>蓄力击球 · 滑动拇指实时瞄准</strong>
+                  <small>按住按钮蓄力看外圈甜点绿区，左右滑动拇指微调出球落点，松手出拍</small>
+                </div>
+                <div className="pop-keymap-tile">
+                  <span className="toy-keycap">短/吊 · 侧旋 · 跳 · 扑</span>
+                  <strong>短按放短 / 长按高吊 · 侧旋与飞扑</strong>
+                  <small>点击「起跳」凌空重扣，跑动时点「飞扑」极限救险，蓄力中可点「收拍」取消</small>
+                </div>
+                <div className="pop-keymap-tile">
+                  <span className="toy-keycap">按住「心流」· 点击「绝技」</span>
+                  <strong>慢放弹反重球 · 满能一键开大</strong>
+                  <small>超频赛专属：按住心流 0.38 倍慢放无伤弹反，满能点击绝技上膛后挥拍爆发</small>
+                </div>
+              </div>
+
+              <div className="pop-controls-section-head">电脑键鼠操控</div>
+              <div className="pop-keymap-grid">
               <div className="pop-keymap-tile">
                 <span className="toy-keycap">W A S D / 方向键</span>
                 <strong>全向灵活跑位</strong>
@@ -312,6 +368,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   收拍 [Q] · 战报 [Tab] · 视角 [V] · 暂停 [Esc]
                 </strong>
                 <small>发球机训练馆内按 [R] 立即出球、按 [G] 切换发球演练</small>
+              </div>
               </div>
             </div>
           )}

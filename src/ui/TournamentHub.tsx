@@ -69,13 +69,19 @@ export const TournamentHub: React.FC<TournamentHubProps> = ({
         completed: false,
       }));
 
-  const [focusedIdx, setFocusedIdx] = useState<number>(
-    activeKindMatches ? tour.currentRound : 0,
-  );
+  const currentRoundDone =
+    activeKindMatches && Boolean(tour.rounds[tour.currentRound]?.completed);
+  const activeStationIdx = activeKindMatches
+    ? currentRoundDone
+      ? Math.min(stations.length - 1, tour.currentRound + 1)
+      : tour.currentRound
+    : 0;
+
+  const [focusedIdx, setFocusedIdx] = useState<number>(activeStationIdx);
 
   useEffect(() => {
-    setFocusedIdx(activeKindMatches ? tour.currentRound : 0);
-  }, [campaignKind, activeKindMatches, tour.currentRound]);
+    setFocusedIdx(activeStationIdx);
+  }, [campaignKind, activeKindMatches, activeStationIdx]);
 
   const focusedRound = stations[focusedIdx] ?? stations[0];
   const oppChar = getCharacterProfile(focusedRound.opponentCharId);
@@ -159,7 +165,8 @@ export const TournamentHub: React.FC<TournamentHubProps> = ({
             const df = DIFFICULTY_PROFILES[rd.difficulty];
             const isSelected = idx === focusedIdx;
             const isDone = activeKindMatches && Boolean(rd.completed);
-            const isCurrent = activeKindMatches && tour.currentRound === idx;
+            const isCurrent =
+              activeKindMatches && !isDone && idx === activeStationIdx;
             const isFinal = idx === stations.length - 1;
 
             return (
@@ -184,7 +191,9 @@ export const TournamentHub: React.FC<TournamentHubProps> = ({
                   )}
                   {isDone && <span className="spc-status-tag done">已通关</span>}
                   {isCurrent && (
-                    <span className="spc-status-tag live">进行中</span>
+                    <span className="spc-status-tag live">
+                      {currentRoundDone ? '下一战' : '进行中'}
+                    </span>
                   )}
                 </div>
 
@@ -274,25 +283,43 @@ export const TournamentHub: React.FC<TournamentHubProps> = ({
 
         {/* 底部主操作栏 */}
         <footer className="campaign-action-bar">
-          {activeKindMatches && (
+          {activeKindMatches ? (
+            <>
+              <button
+                type="button"
+                className="toy-btn cream"
+                onClick={() => onProceedToCharSelect(campaignKind)}
+                onMouseEnter={onHoverSound}
+              >
+                <span>重新开启 · 选择出战英雄</span>
+              </button>
+              <button
+                type="button"
+                className="toy-btn primary-giant"
+                onClick={onContinueActiveCampaign}
+                onMouseEnter={onHoverSound}
+              >
+                <strong>
+                  {currentRoundDone
+                    ? `迎战第 ${activeStationIdx + 1} 站 · ${
+                        getCharacterProfile(
+                          stations[activeStationIdx].opponentCharId,
+                        ).name
+                      } →`
+                    : `继续第 ${activeStationIdx + 1} 站赛程 →`}
+                </strong>
+              </button>
+            </>
+          ) : (
             <button
               type="button"
-              className="toy-btn cream"
-              onClick={onContinueActiveCampaign}
+              className="toy-btn primary-giant"
+              onClick={() => onProceedToCharSelect(campaignKind)}
               onMouseEnter={onHoverSound}
             >
-              <span>继续第 {tour.currentRound + 1} 站赛程</span>
+              <strong>下一步 · 选择出战英雄 →</strong>
             </button>
           )}
-
-          <button
-            type="button"
-            className="toy-btn primary-giant"
-            onClick={() => onProceedToCharSelect(campaignKind)}
-            onMouseEnter={onHoverSound}
-          >
-            <strong>下一步 · 选择出战英雄 →</strong>
-          </button>
         </footer>
       </main>
     </div>

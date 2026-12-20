@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { CareerProfile } from '../career/careerSystem';
 import { ARENA_THEMES, ARENA_THEME_IDS } from '../config/arenaConfig';
 import { DifficultyLevel } from '../config/difficultyConfig';
@@ -14,6 +14,7 @@ import {
   TRIAL_MISSIONS,
   buildWorldTourRounds,
 } from '../modes/campaignModes';
+import { prefetchModelFiles } from '../render/gltfModelAdapter';
 import {
   ArenaThemeId,
   CampaignKind,
@@ -118,22 +119,48 @@ export const CharacterSelectScreen: React.FC<CharacterSelectScreenProps> = ({
 
   // 计算顶部来源横幅文案（只读展示固定首站对手或训练内容，绝无选对手操作）
   let contextLabel = '选择出战英雄';
+  let upcomingOpponentId: CharacterId | null = null;
   if (flow.mode === 'tournament') {
-    const firstOpp = getCharacterProfile(GRAND_PRIX_TEMPLATE[0].opponentCharId);
+    upcomingOpponentId = GRAND_PRIX_TEMPLATE[0].opponentCharId;
+    const firstOpp = getCharacterProfile(upcomingOpponentId);
     contextLabel = `破界大师杯 · 首站将迎战 ${firstOpp.name}`;
   } else if (flow.mode === 'world_tour') {
     const tourRounds = buildWorldTourRounds(safePlayerId);
-    const firstOpp = getCharacterProfile(tourRounds[0].opponentCharId);
+    upcomingOpponentId = tourRounds[0].opponentCharId;
+    const firstOpp = getCharacterProfile(upcomingOpponentId);
     contextLabel = `世界巡回赛 · 首站将迎战 ${firstOpp.name}`;
   } else if (flow.mode === 'trials') {
     const tm =
       TRIAL_MISSIONS.find((m) => m.id === (flow.trialMissionId ?? 1)) ??
       TRIAL_MISSIONS[0];
+    upcomingOpponentId = tm.opponentCharId;
     contextLabel = `专项战术试炼 · ${tm.title}`;
   } else if (isTraining) {
     const fm = flow.feedMode ?? snapshot.feedMode;
     contextLabel = `发球机自由练 · ${FEED_LABEL[fm]}`;
   }
+
+  // 玩家在选人页浏览时，提前高优预取我方与即将迎战的固定对手（或发球机）GLB 至全局字节缓存，确保点击「出战开球」零原型闪烁秒进赛场
+  useEffect(() => {
+    const preloadList = [
+      charProf.glbFileName,
+      paddleProf.glbFileName,
+      'scene_pickleball.glb',
+    ];
+    if (upcomingOpponentId) {
+      const oppProf = getCharacterProfile(upcomingOpponentId);
+      const oppPad = getSignaturePaddleProfile(upcomingOpponentId);
+      preloadList.push(oppProf.glbFileName, oppPad.glbFileName);
+    } else if (isTraining) {
+      preloadList.push('scene_machine.glb');
+    }
+    void prefetchModelFiles(preloadList, 'high');
+  }, [
+    charProf.glbFileName,
+    paddleProf.glbFileName,
+    upcomingOpponentId,
+    isTraining,
+  ]);
 
   const stats: [string, number][] = [
     ['移速爆发', statPct(charProf.speedMult)],

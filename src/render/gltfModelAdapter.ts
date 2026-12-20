@@ -4481,12 +4481,249 @@ export function extractSpectatorPoseParts(
   return { seated, standing };
 }
 
-export function parseGlbBuffer(buffer: ArrayBuffer): Promise<GLTF> {
-  return new Promise((resolve, reject) => {
-    if (!buffer || buffer.byteLength < 12) {
-      reject(new Error('模型文件字节长度不足或为空文件'));
-      return;
+export type GlbLoadPriority = 'high' | 'low';
+
+export function resolveModelUrl(filenameOrUrl: string): string {
+  const trimmed = filenameOrUrl.trim();
+  if (!trimmed) return '';
+  if (/^(https?:|blob:|data:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  const base =
+    (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ??
+    '/';
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  if (trimmed.startsWith('/models/')) {
+    return `${normalizedBase}models/${trimmed.slice('/models/'.length)}`;
+  }
+  if (trimmed.startsWith('models/')) {
+    return `${normalizedBase}models/${trimmed.slice('models/'.length)}`;
+  }
+  if (trimmed.startsWith('/')) {
+    return `${normalizedBase}${trimmed.slice(1)}`;
+  }
+  return `${normalizedBase}models/${trimmed}`;
+}
+
+interface InflightGlbJob {
+  url: string;
+  priority: GlbLoadPriority;
+  started: boolean;
+  promise: Promise<ArrayBuffer | null>;
+  resolve: (buf: ArrayBuffer | null) => void;
+}
+
+// 全局共享 GLB 字节缓存与双通道优先级网络调度器（展示台、通道进场与实战主引擎 100% 共享复用，杜绝重复下载与带宽抢占）
+const glbBufferMemoryCache = new Map<string, ArrayBuffer>();
+const glbInflightMap = new Map<string, InflightGlbJob>();
+const highGlbQueue: InflightGlbJob[] = [];
+const lowGlbQueue: InflightGlbJob[] = [];
+let activeHighGlbFetches = 0;
+let activeLowGlbFetches = 0;
+// 严格控制在 3 高优 + 2 低优（且低优仅在无高优任务时运行），配合 wave1 贴图 3 并发（2 + 3 <= 5 < 6 同源连接池），确保首屏看台 3D 与 UI 贴图双双零阻塞秒出
+const MAX_HIGH_GLB_CONCURRENCY = 3;
+const MAX_LOW_GLB_CONCURRENCY = 2;
+
+let lowPriorityGateReady = true;
+let lowPriorityGateGen = 0;
+
+/**
+ * 为后台低优 3D 道具/预热设置首屏 UI 贴图让路闸门：
+ * 首屏徽章与大厅 5 张模式卡片贴图加载完（或超时熔断）前，暂缓低优背景 GLB 下载，但高优当前对局/展台角色始终零阻塞直通。
+ */
+export function setLowPriorityGlbGate(gate: Promise<unknown> | null): void {
+  const gen = ++lowPriorityGateGen;
+  if (!gate) {
+    lowPriorityGateReady = true;
+    pumpGlbQueues();
+    return;
+  }
+  lowPriorityGateReady = false;
+  void gate.finally(() => {
+    if (lowPriorityGateGen === gen) {
+      lowPriorityGateReady = true;
+      pumpGlbQueues();
     }
+  });
+}
+
+/** 供单元测试清理内存字节缓存与调度队列状态 */
+export function resetGlbCacheForTesting(): void {
+  glbBufferMemoryCache.clear();
+  glbInflightMap.clear();
+  highGlbQueue.length = 0;
+  lowGlbQueue.length = 0;
+  activeHighGlbFetches = 0;
+  activeLowGlbFetches = 0;
+  lowPriorityGateReady = true;
+  lowPriorityGateGen += 1;
+}
+
+async function downloadGlbFromNetwork(
+  url: string,
+  priority: GlbLoadPriority,
+): Promise<ArrayBuffer | null> {
+  const maxRetries = 2;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const res = await fetch(url, { priority } as RequestInit);
+      if (!res.ok) {
+        const retryableStatus =
+          res.status === 408 || res.status === 429 || res.status >= 500;
+        if (retryableStatus && attempt < maxRetries) {
+          await new Promise<void>((r) =>
+            setTimeout(r, 280 * (attempt + 1)),
+          );
+          continue;
+        }
+        return null;
+      }
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength < 12) return null;
+      // 校验 GLB 魔数 'glTF' (0x46546C67)，避免误解析 SPA HTML 回退页
+      const magic = new DataView(buf).getUint32(0, true);
+      if (magic !== 0x46546c67) return null;
+      return buf;
+    } catch {
+      if (attempt < maxRetries) {
+        await new Promise<void>((r) => setTimeout(r, 280 * (attempt + 1)));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function startGlbJob(job: InflightGlbJob, lane: GlbLoadPriority): void {
+  job.started = true;
+  if (lane === 'high') {
+    activeHighGlbFetches += 1;
+  } else {
+    activeLowGlbFetches += 1;
+  }
+  void downloadGlbFromNetwork(job.url, job.priority)
+    .then((buf) => {
+      if (buf) {
+        glbBufferMemoryCache.set(job.url, buf);
+      }
+      job.resolve(buf);
+    })
+    .finally(() => {
+      if (lane === 'high') {
+        activeHighGlbFetches = Math.max(0, activeHighGlbFetches - 1);
+      } else {
+        activeLowGlbFetches = Math.max(0, activeLowGlbFetches - 1);
+      }
+      glbInflightMap.delete(job.url);
+      pumpGlbQueues();
+    });
+}
+
+function pumpGlbQueues(): void {
+  while (
+    activeHighGlbFetches < MAX_HIGH_GLB_CONCURRENCY &&
+    highGlbQueue.length > 0
+  ) {
+    const job = highGlbQueue.shift();
+    if (job && !job.started) {
+      startGlbJob(job, 'high');
+    }
+  }
+
+  if (
+    !lowPriorityGateReady ||
+    activeHighGlbFetches > 0 ||
+    highGlbQueue.length > 0
+  ) {
+    return;
+  }
+
+  while (
+    activeLowGlbFetches < MAX_LOW_GLB_CONCURRENCY &&
+    lowGlbQueue.length > 0 &&
+    activeHighGlbFetches === 0 &&
+    highGlbQueue.length === 0
+  ) {
+    const job = lowGlbQueue.shift();
+    if (job && !job.started) {
+      startGlbJob(job, 'low');
+    }
+  }
+}
+
+/**
+ * 获取全局缓存的 GLB 原始字节（仅缓存合法成功字节，失败绝不永久污染缓存；低优排队任务遇到高优请求时自动插队提权）
+ */
+export function fetchCachedGlbBuffer(
+  rawUrl: string,
+  priority: GlbLoadPriority = 'high',
+): Promise<ArrayBuffer | null> {
+  const url = resolveModelUrl(rawUrl);
+  if (!url) return Promise.resolve(null);
+
+  const cached = glbBufferMemoryCache.get(url);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+
+  const existing = glbInflightMap.get(url);
+  if (existing) {
+    if (priority === 'high' && existing.priority === 'low' && !existing.started) {
+      const idx = lowGlbQueue.indexOf(existing);
+      if (idx >= 0) {
+        lowGlbQueue.splice(idx, 1);
+      }
+      existing.priority = 'high';
+      highGlbQueue.unshift(existing);
+      pumpGlbQueues();
+    }
+    return existing.promise;
+  }
+
+  let resolveFn!: (buf: ArrayBuffer | null) => void;
+  const promise = new Promise<ArrayBuffer | null>((resolve) => {
+    resolveFn = resolve;
+  });
+
+  const job: InflightGlbJob = {
+    url,
+    priority,
+    started: false,
+    promise,
+    resolve: resolveFn,
+  };
+  glbInflightMap.set(url, job);
+  if (priority === 'high') {
+    highGlbQueue.push(job);
+  } else {
+    lowGlbQueue.push(job);
+  }
+  pumpGlbQueues();
+  return promise;
+}
+
+/** 批量预取指定模型文件至全局共享内存字节缓存 */
+export async function prefetchModelFiles(
+  filenames: ReadonlyArray<string>,
+  priority: GlbLoadPriority = 'high',
+): Promise<void> {
+  const unique = Array.from(
+    new Set(filenames.map((f) => f.trim()).filter(Boolean)),
+  );
+  await Promise.all(unique.map((fn) => fetchCachedGlbBuffer(fn, priority)));
+}
+
+export async function parseGlbBuffer(buffer: ArrayBuffer): Promise<GLTF> {
+  if (!buffer || buffer.byteLength < 12) {
+    throw new Error('模型文件字节长度不足或为空文件');
+  }
+  const maybeReady = (MeshoptDecoder as unknown as { ready?: Promise<unknown> })
+    ?.ready;
+  if (maybeReady && typeof maybeReady.then === 'function') {
+    await maybeReady.catch(() => undefined);
+  }
+  return new Promise((resolve, reject) => {
     sharedLoader.parse(
       buffer,
       '',
@@ -4502,16 +4739,14 @@ export function parseGlbBuffer(buffer: ArrayBuffer): Promise<GLTF> {
   });
 }
 
-export async function fetchAndParseGlbUrl(url: string): Promise<GLTF | null> {
+export async function fetchAndParseGlbUrl(
+  url: string,
+  priority: GlbLoadPriority = 'high',
+): Promise<GLTF | null> {
   try {
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength < 12) return null;
-    // 校验 GLB 魔数 'glTF' (0x46546C67)，避免误解析 SPA HTML 回退页
-    const magic = new DataView(buf).getUint32(0, true);
-    if (magic !== 0x46546c67) return null;
-    return await parseGlbBuffer(buf);
+    const buf = await fetchCachedGlbBuffer(url, priority);
+    if (!buf) return null;
+    return await parseGlbBuffer(buf.slice(0));
   } catch {
     return null;
   }

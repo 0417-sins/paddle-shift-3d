@@ -15,13 +15,18 @@ import { ARENA_THEME_IDS } from './config/arenaConfig';
 import { DifficultyLevel } from './config/difficultyConfig';
 import { DEFAULT_PHYSICS_CONFIG, PhysicsConfig } from './config/physicsConfig';
 import {
-  CHARACTER_ROSTER,
   DEFAULT_PLAYER_CHAR_ID,
+  getCharacterProfile,
   getSignaturePaddleProfile,
   isPlayableCharacter,
 } from './config/rosterConfig';
 import { ChargeConfig, DEFAULT_CHARGE_CONFIG } from './config/shotConfig';
 import { GameEngine } from './core/gameEngine';
+import { VirtualHoldButton, VirtualPulseAction } from './input/inputManager';
+import {
+  resolveTouchControlsActive,
+  useMobileViewport,
+} from './utils/mobileDetect';
 import {
   GRAND_PRIX_TEMPLATE,
   TRIAL_MISSIONS,
@@ -40,7 +45,11 @@ import {
   PvpRoomState,
   PvpTransportMode,
 } from './net/pvpTypes';
-import { CustomModelSlot } from './render/gltfModelAdapter';
+import {
+  CustomModelSlot,
+  prefetchModelFiles,
+  setLowPriorityGlbGate,
+} from './render/gltfModelAdapter';
 import {
   ArenaThemeId,
   CampaignKind,
@@ -54,8 +63,8 @@ import {
   CharacterSelectScreen,
   PendingLaunchFlow,
 } from './ui/CharacterSelectScreen';
+import { cancelShowcasePrewarm } from './ui/CharacterTurntable3D';
 import { CodexAcademyScreen, CodexTabId } from './ui/CodexAcademyScreen';
-import { preloadCutoutPortraits } from './ui/cutoutImage';
 import { HudOverlay } from './ui/HudOverlay';
 import { MainHub } from './ui/MainHub';
 import { OnlineLobbyScreen } from './ui/OnlineLobbyScreen';
@@ -68,7 +77,7 @@ import {
   TrainingSubTab,
   TrialsTowerHub,
 } from './ui/TrialsTowerHub';
-import { preloadUiTextures, UI_TEXTURES } from './ui/uiTextureAssets';
+import { preloadUiTextures } from './ui/uiTextureAssets';
 import { VsLoadingSplash, VsSplashContext } from './ui/VsLoadingSplash';
 
 export type AppScreenId =
@@ -222,11 +231,13 @@ export const App: React.FC = () => {
   const engineRef = useRef<GameEngine | null>(null);
   const pvpClientRef = useRef<PvpClient | null>(null);
   const pendingVsActionRef = useRef<(() => void) | null>(null);
+  const vsLaunchGenRef = useRef(0);
   const matchSettledGuardRef = useRef(false);
   const wasPausedBeforeStatsRef = useRef(false);
 
   const [webglError, setWebglError] = useState<string | null>(null);
   const [engineRetryTick, setEngineRetryTick] = useState(0);
+  const [vsAssetsReady, setVsAssetsReady] = useState(true);
 
   // 清晰 4 层页面流转：title -> hub -> (tournament_hub | trials_hub | codex) -> char_select -> vs_splash -> playing
   const [screen, setScreen] = useState<AppScreenId>('title');
@@ -271,6 +282,11 @@ export const App: React.FC = () => {
 
   const [userSettings, setUserSettings] = useState<UserSettingsProfile>(() =>
     loadUserSettings(),
+  );
+  const mobileViewport = useMobileViewport();
+  const touchControlsActive = resolveTouchControlsActive(
+    userSettings.touchControlsMode,
+    mobileViewport,
   );
 
   const [snapshot, setSnapshot] = useState<HudSnapshot>(INITIAL_SNAPSHOT);
@@ -325,10 +341,13 @@ export const App: React.FC = () => {
   const [pvpChat, setPvpChat] = useState<PvpChatMessage[]>([]);
   const [pvpError, setPvpError] = useState<string | null>(null);
 
-  // 初始化 3D 物理与体育馆渲染主引擎
+  // 初始化 3D 物理与体育馆渲染主引擎（严格先启动首屏与二级模式大厅核心 UI 贴图高优加载，并阻塞后台低优 3D 道具抢占带宽）
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+
+    const uiWave0Ready = preloadUiTextures();
+    setLowPriorityGlbGate(uiWave0Ready);
 
     let engine: GameEngine | null = null;
     try {
@@ -363,23 +382,8 @@ export const App: React.FC = () => {
       setSnapshot(snap);
     });
 
-    // 预热全新 Q 版 UI 贴图与开场徽章/角色立绘
-    preloadUiTextures();
-    const warmTimer = window.setTimeout(() => {
-      preloadCutoutPortraits([
-        UI_TEXTURES.titleEmblem,
-        UI_TEXTURES.pedestalCute,
-        UI_TEXTURES.vsBadge,
-        CHARACTER_ROSTER.momo.portraitUrl,
-        getSignaturePaddleProfile('momo').portraitUrl,
-        CHARACTER_ROSTER.tangyuan.portraitUrl,
-        CHARACTER_ROSTER.baobao.portraitUrl,
-      ]);
-    }, 100);
-
     const activeEngine = engine;
     return () => {
-      window.clearTimeout(warmTimer);
       unsub();
       activeEngine.dispose();
       engineRef.current = null;
@@ -391,6 +395,57 @@ export const App: React.FC = () => {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engineRetryTick]);
+
+  // 同步手机触控模式开关至底层输入管理器，并监听移动端首次轻触解锁音频
+  useEffect(() => {
+    engineRef.current?.setTouchControlsEnabled(touchControlsActive);
+  }, [touchControlsActive, engineRetryTick]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const unlockOnce = (): void => {
+      engineRef.current?.unlockAudio();
+    };
+    window.addEventListener('pointerdown', unlockOnce, { passive: true });
+    window.addEventListener('touchstart', unlockOnce, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('touchstart', unlockOnce);
+    };
+  }, []);
+
+  const handleVirtualMove = useCallback(
+    (moveX: number, moveZ: number, sprint: boolean): void => {
+      engineRef.current?.setVirtualMove(moveX, moveZ, sprint);
+    },
+    [],
+  );
+
+  const handleVirtualButton = useCallback(
+    (btn: VirtualHoldButton, down: boolean): void => {
+      engineRef.current?.setVirtualButton(btn, down);
+    },
+    [],
+  );
+
+  const handleVirtualAction = useCallback((action: VirtualPulseAction): void => {
+    engineRef.current?.triggerVirtualAction(action);
+  }, []);
+
+  const handleVirtualAim = useCallback(
+    (aimX: number, aimForward?: number): void => {
+      engineRef.current?.setVirtualAim(aimX, aimForward);
+    },
+    [],
+  );
+
+  const handleClearVirtualAim = useCallback((): void => {
+    engineRef.current?.clearVirtualAim();
+  }, []);
+
+  const handleClearVirtualInputs = useCallback((): void => {
+    engineRef.current?.clearVirtualInputs();
+  }, []);
 
   // 卸载时清理联机客户端
   useEffect(() => {
@@ -420,6 +475,22 @@ export const App: React.FC = () => {
         setPvpRoom(room);
         setPvpRole(role);
         setPvpError(null);
+        if (room) {
+          const preloadFiles = ['scene_pickleball.glb'];
+          if (room.host?.charId) {
+            preloadFiles.push(
+              getCharacterProfile(room.host.charId).glbFileName,
+              getSignaturePaddleProfile(room.host.charId).glbFileName,
+            );
+          }
+          if (room.guest?.charId) {
+            preloadFiles.push(
+              getCharacterProfile(room.guest.charId).glbFileName,
+              getSignaturePaddleProfile(room.guest.charId).glbFileName,
+            );
+          }
+          void prefetchModelFiles(preloadFiles, 'high');
+        }
         if (room?.inMatch && role) {
           const isHostRole = role === 'host';
           engineRef.current?.setOnlineMetaUpdate({
@@ -429,6 +500,8 @@ export const App: React.FC = () => {
         }
       },
       onMatchStart: (room, role) => {
+        cancelShowcasePrewarm();
+        const launchGen = ++vsLaunchGenRef.current;
         setPvpRoom(room);
         setPvpRole(role);
         setPvpError(null);
@@ -457,15 +530,28 @@ export const App: React.FC = () => {
           dynamicCourtEnabled: room.dynamicCourtEnabled,
           pingMs: client.getPingMs() || 1,
         });
-        setHasActiveMatch(true);
-        setScreen('playing');
-        eng.setShowcaseMode('off');
-        eng.setUiBlockingInput(false);
-        eng.setPaused(false);
-        eng.playUiSound('vs_clash');
-        eng.playMatchIntro();
+        const enterOnlineCourt = (): void => {
+          if (vsLaunchGenRef.current !== launchGen) return;
+          setHasActiveMatch(true);
+          setScreen('playing');
+          eng.setShowcaseMode('off');
+          eng.setUiBlockingInput(false);
+          eng.setPaused(false);
+          eng.playUiSound('vs_clash');
+          eng.playMatchIntro();
+        };
+        if (eng.areActiveActorsReady()) {
+          enterOnlineCourt();
+        } else {
+          eng.setPaused(true, 'manual');
+          eng.setUiBlockingInput(true);
+          void eng.waitForActiveActorsReady(10000).then(() => {
+            enterOnlineCourt();
+          });
+        }
       },
       onReturnedToLobby: (room, role) => {
+        vsLaunchGenRef.current += 1;
         setPvpRoom(room);
         setPvpRole(role);
         setPvpError(null);
@@ -701,15 +787,39 @@ export const App: React.FC = () => {
     setScreen('hub');
   }, []);
 
-  // 带赛前 VS 斜切加载演出的正式开局入口
+  // 带赛前 3D 球员通道进场演出的正式开局入口（进通道瞬间立即配置对局并高优预挂载双方真实 3D 模型，确保进场零原型、零旧角色！）
   const triggerMatchWithVsSplash = useCallback(
     (context: VsSplashContext, executeEngineLaunch: () => void): void => {
+      cancelShowcasePrewarm();
+      const launchGen = ++vsLaunchGenRef.current;
       matchSettledGuardRef.current = false;
       setSettlementOutcome(null);
       setStatsOpen(false);
+      setLabOpen(false);
       setVsContext(context);
-      pendingVsActionRef.current = executeEngineLaunch;
-      engineRef.current?.playUiSound('vs_clash');
+
+      const eng = engineRef.current;
+      if (eng) {
+        eng.setPaused(true, 'manual');
+        eng.setUiBlockingInput(true);
+        executeEngineLaunch();
+        pendingVsActionRef.current = null;
+
+        const alreadyReady = eng.areActiveActorsReady();
+        setVsAssetsReady(alreadyReady);
+        if (!alreadyReady) {
+          void eng.waitForActiveActorsReady(12000).then(() => {
+            if (vsLaunchGenRef.current === launchGen) {
+              setVsAssetsReady(true);
+            }
+          });
+        }
+      } else {
+        pendingVsActionRef.current = executeEngineLaunch;
+        setVsAssetsReady(true);
+      }
+
+      eng?.playUiSound('vs_clash');
       setScreen('vs_splash');
     },
     [],
@@ -741,13 +851,18 @@ export const App: React.FC = () => {
         ? rawPlayerId
         : DEFAULT_PLAYER_CHAR_ID;
 
-      // 发球机自由练：直接进训练馆
+      // 发球机自由练：等待主角与发球机真实 3D 模型挂载就绪后再展示训练馆，杜绝闪现老原型建模
       if (flow.mode === 'training') {
+        cancelShowcasePrewarm();
+        const launchGen = ++vsLaunchGenRef.current;
         playClick();
         matchSettledGuardRef.current = false;
         setSettlementOutcome(null);
         setStatsOpen(false);
+        setLabOpen(false);
         const feedMode = flow.feedMode ?? setupDraft.feedMode;
+        eng.setPaused(true, 'manual');
+        eng.setUiBlockingInput(true);
         eng.setPlayerCharacter(chosenPlayerId);
         eng.setArenaTheme(setupDraft.arenaTheme);
         eng.setDynamicCourtEnabled(true);
@@ -756,11 +871,22 @@ export const App: React.FC = () => {
         eng.setRuleVariant('surge');
         eng.setGameMode('training');
         setLabOptions(eng.getLabOptions());
-        setHasActiveMatch(true);
-        setScreen('playing');
-        eng.setShowcaseMode('off');
-        eng.setUiBlockingInput(false);
-        eng.setPaused(false);
+
+        const enterTrainingCourt = (): void => {
+          if (vsLaunchGenRef.current !== launchGen) return;
+          setHasActiveMatch(true);
+          setScreen('playing');
+          eng.setShowcaseMode('off');
+          eng.setUiBlockingInput(false);
+          eng.setPaused(false);
+        };
+        if (eng.areActiveActorsReady()) {
+          enterTrainingCourt();
+        } else {
+          void eng.waitForActiveActorsReady(10000).then(() => {
+            enterTrainingCourt();
+          });
+        }
         return;
       }
 
@@ -915,15 +1041,43 @@ export const App: React.FC = () => {
   const handleResumeActiveMatch = useCallback((): void => {
     const eng = engineRef.current;
     if (!eng) return;
+    cancelShowcasePrewarm();
+    const resumeGen = ++vsLaunchGenRef.current;
     playClick();
     eng.previewArenaBackdrop(snapshotRef.current.arenaTheme);
     eng.enforceCampaignOpponentIfNeeded();
     setStatsOpen(false);
-    setScreen('playing');
-    eng.setShowcaseMode('off');
-    eng.setUiBlockingInput(false);
-    eng.setPaused(false);
+    const enterResumedCourt = (): void => {
+      if (vsLaunchGenRef.current !== resumeGen) return;
+      setScreen('playing');
+      eng.setShowcaseMode('off');
+      eng.setUiBlockingInput(false);
+      eng.setPaused(false);
+    };
+    if (eng.areActiveActorsReady()) {
+      enterResumedCourt();
+    } else {
+      eng.setPaused(true, 'manual');
+      eng.setUiBlockingInput(true);
+      void eng.waitForActiveActorsReady(10000).then(() => {
+        enterResumedCourt();
+      });
+    }
   }, [playClick]);
+
+  const handleContinueActiveCampaign = useCallback((): void => {
+    const curTour = snapshotRef.current.tournament;
+    const currentRoundCompleted =
+      curTour.active &&
+      !curTour.championWon &&
+      !curTour.eliminated &&
+      Boolean(curTour.rounds[curTour.currentRound]?.completed);
+    if (currentRoundCompleted) {
+      handleAdvanceTournament();
+      return;
+    }
+    handleResumeActiveMatch();
+  }, [handleAdvanceTournament, handleResumeActiveMatch]);
 
   const handleReturnToMainHubFromGame = useCallback((): void => {
     playBack();
@@ -1076,11 +1230,25 @@ export const App: React.FC = () => {
     hasActiveMatch &&
     snapshot.match.phase !== 'match_over' &&
     snapshot.gameMode !== 'online_pvp';
+  const hasOngoingCampaign =
+    hasActiveMatch &&
+    (snapshot.gameMode === 'tournament' ||
+      snapshot.gameMode === 'world_tour') &&
+    snapshot.tournament.active &&
+    !snapshot.tournament.championWon &&
+    !snapshot.tournament.eliminated;
+  const preserveEngineMatchState = canResumeMatch || hasOngoingCampaign;
   const setupPreviewSnapshot = applySetupDraftToSnapshot(
     snapshot,
     setupDraft,
     pendingFlow,
   );
+  const tournamentViewSnapshot: HudSnapshot = hasOngoingCampaign
+    ? {
+        ...snapshot,
+        muted: snapshot.muted,
+      }
+    : setupPreviewSnapshot;
   const activeUiArena =
     screen === 'char_select' && pendingFlow.mode === 'training'
       ? setupDraft.arenaTheme
@@ -1091,6 +1259,9 @@ export const App: React.FC = () => {
       className="app-shell"
       data-arena={activeUiArena}
       data-screen={screen}
+      data-mobile={mobileViewport.isMobileLayout ? 'true' : 'false'}
+      data-orientation={mobileViewport.isPortrait ? 'portrait' : 'landscape'}
+      data-touch={touchControlsActive ? 'true' : 'false'}
       onDragOver={(e) => {
         e.preventDefault();
         if (!dragActive) setDragActive(true);
@@ -1196,7 +1367,7 @@ export const App: React.FC = () => {
       {screen === 'tournament_hub' && (
         <TournamentHub
           campaignKind={campaignKind}
-          snapshot={setupPreviewSnapshot}
+          snapshot={tournamentViewSnapshot}
           career={career}
           hasActiveMatch={canResumeMatch}
           onResumeActiveMatch={handleResumeActiveMatch}
@@ -1206,6 +1377,17 @@ export const App: React.FC = () => {
           }}
           onProceedToCharSelect={(kind) => {
             playClick();
+            const safePlayer = isPlayableCharacter(setupDraft.playerCharId)
+              ? setupDraft.playerCharId
+              : DEFAULT_PLAYER_CHAR_ID;
+            const firstOpp =
+              kind === 'masters'
+                ? GRAND_PRIX_TEMPLATE[0].opponentCharId
+                : buildWorldTourRounds(safePlayer)[0].opponentCharId;
+            setSetupDraft((prev) => ({ ...prev, aiCharId: firstOpp }));
+            if (!preserveEngineMatchState) {
+              engineRef.current?.setLoadout('ai', firstOpp);
+            }
             setPendingFlow({
               mode: kind === 'masters' ? 'tournament' : 'world_tour',
               ruleVariant: kind === 'masters' ? 'surge' : 'classic',
@@ -1214,7 +1396,7 @@ export const App: React.FC = () => {
             setPreviousMenuScreen('tournament_hub');
             setScreen('char_select');
           }}
-          onContinueActiveCampaign={handleResumeActiveMatch}
+          onContinueActiveCampaign={handleContinueActiveCampaign}
           onOpenSettings={() => setSettingsOpen(true)}
           onToggleMute={() => engineRef.current?.toggleMute()}
           onHoverSound={playHover}
@@ -1370,11 +1552,21 @@ export const App: React.FC = () => {
           onProceedToCharSelect={(sel: TrainingSelectionPayload) => {
             playClick();
             if (sel.mode === 'trials') {
+              const mid = sel.trialMissionId ?? 1;
+              const tDef =
+                TRIAL_MISSIONS.find((m) => m.id === mid) ?? TRIAL_MISSIONS[0];
               setTrainingSubTab('trials');
+              setSetupDraft((prev) => ({
+                ...prev,
+                aiCharId: tDef.opponentCharId,
+              }));
+              if (!preserveEngineMatchState) {
+                engineRef.current?.setLoadout('ai', tDef.opponentCharId);
+              }
               setPendingFlow({
                 mode: 'trials',
                 ruleVariant: 'surge',
-                trialMissionId: sel.trialMissionId ?? 1,
+                trialMissionId: mid,
               });
             } else {
               const fm = sel.feedMode ?? 'drive';
@@ -1452,7 +1644,7 @@ export const App: React.FC = () => {
           onResumeActiveMatch={handleResumeActiveMatch}
           onBack={() => {
             playBack();
-            if (canResumeMatch) {
+            if (preserveEngineMatchState) {
               engineRef.current?.previewArenaBackdrop(snapshot.arenaTheme);
             }
             setScreen(previousMenuScreen);
@@ -1462,8 +1654,19 @@ export const App: React.FC = () => {
               ? cid
               : DEFAULT_PLAYER_CHAR_ID;
             playClick();
-            setSetupDraft((prev) => ({ ...prev, playerCharId: safeCid }));
-            if (!canResumeMatch) {
+            const nextWorldTourOpp =
+              pendingFlow.mode === 'world_tour'
+                ? buildWorldTourRounds(safeCid)[0].opponentCharId
+                : null;
+            setSetupDraft((prev) => ({
+              ...prev,
+              playerCharId: safeCid,
+              ...(nextWorldTourOpp ? { aiCharId: nextWorldTourOpp } : {}),
+            }));
+            if (!preserveEngineMatchState) {
+              if (nextWorldTourOpp) {
+                engineRef.current?.setLoadout('ai', nextWorldTourOpp);
+              }
               engineRef.current?.setPlayerCharacter(safeCid);
             }
           }}
@@ -1471,21 +1674,21 @@ export const App: React.FC = () => {
             playClick();
             setSetupDraft((prev) => ({ ...prev, arenaTheme: aid }));
             engineRef.current?.previewArenaBackdrop(aid);
-            if (!canResumeMatch) {
+            if (!preserveEngineMatchState) {
               engineRef.current?.setArenaTheme(aid);
             }
           }}
           onChangeScoringMode={(scoring: ScoringMode) => {
             playClick();
             setSetupDraft((prev) => ({ ...prev, scoringMode: scoring }));
-            if (!canResumeMatch) {
+            if (!preserveEngineMatchState) {
               engineRef.current?.setScoringMode(scoring);
             }
           }}
           onChangeDifficulty={(level: DifficultyLevel) => {
             playClick();
             setSetupDraft((prev) => ({ ...prev, difficulty: level }));
-            if (!canResumeMatch) {
+            if (!preserveEngineMatchState) {
               engineRef.current?.setDifficulty(level);
               if (engineRef.current) {
                 setLabOptions(engineRef.current.getLabOptions());
@@ -1504,6 +1707,7 @@ export const App: React.FC = () => {
         <VsLoadingSplash
           context={vsContext}
           modalOpen={settingsOpen || labOpen}
+          assetsReady={vsAssetsReady}
           onFinish={handleVsSplashFinished}
         />
       )}
@@ -1528,6 +1732,26 @@ export const App: React.FC = () => {
         onManualFeed={() => engineRef.current?.triggerManualFeed()}
         onServeReady={() => engineRef.current?.enterServeReady()}
         onRestartMatch={() => {
+          const curSnap = snapshotRef.current;
+          if (
+            (curSnap.gameMode === 'tournament' ||
+              curSnap.gameMode === 'world_tour') &&
+            curSnap.tournament.active &&
+            curSnap.tournament.championWon
+          ) {
+            const isWorldTour =
+              curSnap.gameMode === 'world_tour' ||
+              curSnap.tournament.campaignKind === 'world_tour';
+            launchFlowNow(
+              {
+                mode: isWorldTour ? 'world_tour' : 'tournament',
+                ruleVariant: isWorldTour ? 'classic' : 'surge',
+                campaignKind: isWorldTour ? 'world_tour' : 'masters',
+              },
+              curSnap.playerCharId,
+            );
+            return;
+          }
           playClick();
           matchSettledGuardRef.current = false;
           setSettlementOutcome(null);
@@ -1550,6 +1774,14 @@ export const App: React.FC = () => {
         onOnlineRematch={handleOnlineRematchVote}
         onReturnToOnlineLobby={handleReturnToOnlineLobbyFromGame}
         onHoverSound={playHover}
+        touchControlsActive={touchControlsActive}
+        isMobileLandscape={mobileViewport.isMobileLandscape}
+        onVirtualMove={handleVirtualMove}
+        onVirtualButton={handleVirtualButton}
+        onVirtualAction={handleVirtualAction}
+        onVirtualAim={handleVirtualAim}
+        onClearVirtualAim={handleClearVirtualAim}
+        onClearVirtualInputs={handleClearVirtualInputs}
       />
 
       {/* 全局系统设置弹窗 */}

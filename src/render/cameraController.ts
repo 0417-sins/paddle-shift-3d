@@ -43,18 +43,50 @@ function easeInOutQuad(t: number): number {
   return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
 }
 
+export interface ResponsiveFramingResult {
+  fov: number;
+  distanceScale: number;
+  showcaseFovBoost: number;
+}
+
+/**
+ * 纯函数：计算竖屏/窄屏手机下的自适应三维镜头视场角与安全拉远倍率。
+ * - 横屏桌面与标准 4:3 (aspect >= 1.22)：严格保持 1.0 倍与原始视场角，零偏移；
+ * - 竖屏手机 (aspect < 1.22，如 390×844 ≈ 0.46)：平滑增宽视场角并沿光轴微拉远，
+ *   确保球场双边线、底线退防与落点箭头 100% 完整呈现在手机屏内且零畸变。
+ */
+export function computeResponsiveFraming(
+  aspect: number,
+  baseFov: number,
+): ResponsiveFramingResult {
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
+  if (safeAspect >= 1.22) {
+    return { fov: baseFov, distanceScale: 1, showcaseFovBoost: 0 };
+  }
+  const narrowT = Math.min(1, Math.max(0, (1.22 - safeAspect) / (1.22 - 0.45)));
+  return {
+    fov: baseFov + narrowT * 14,
+    distanceScale: 1 + narrowT * 0.16,
+    showcaseFovBoost: narrowT * 11,
+  };
+}
+
 /**
  * 商业级稳定竞技与电影演出镜头控制器：
  * - 常规对局严格锁定预设基准坐标，提供零漂移水平基向量；
+ * - 支持竖屏/横屏手机自适应视场角与光轴距离补偿，完整覆盖整座球场边线；
  * - 支持重击微震 + 瞬间冲击微缩放微倾（Camera Punch）；
  * - 支持三套电影级特写演出运镜：赛前体育馆入场仪式、大招拉近慢动作英雄特写、得分/夺冠庆祝特写，结束瞬间丝滑精准归位。
  */
 export class CameraController {
   public readonly camera: THREE.PerspectiveCamera;
   private presetIndex = 0;
+  private aspect = 16 / 9;
   private basePosition = new THREE.Vector3();
+  private effectivePosition = new THREE.Vector3();
   private baseTarget = new THREE.Vector3();
   private baseFov = 48;
+  private effectiveFov = 48;
 
   private shakeTimer = 0;
   private shakeDuration = 0;
@@ -79,8 +111,10 @@ export class CameraController {
   private viewSide: 'south' | 'north' = 'south';
 
   constructor(aspect: number) {
+    const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
+    this.aspect = safeAspect;
     const p = CAMERA_PRESETS[0];
-    this.camera = new THREE.PerspectiveCamera(p.fov, aspect, 0.1, 120);
+    this.camera = new THREE.PerspectiveCamera(p.fov, safeAspect, 0.1, 120);
     this.applyPreset(0);
   }
 
@@ -134,8 +168,10 @@ export class CameraController {
     if (mode === 'off') {
       this.applyPreset(this.presetIndex);
     } else {
-      this.camera.fov =
+      const framing = computeResponsiveFraming(this.aspect, this.baseFov);
+      const rawShowcaseFov =
         mode === 'podium' ? 40 : mode === 'arena_pan' ? 44 : 43;
+      this.camera.fov = rawShowcaseFov + framing.showcaseFovBoost;
       this.camera.updateProjectionMatrix();
       this.updateShowcase(0);
     }
@@ -237,9 +273,23 @@ export class CameraController {
     );
   }
 
+  private recomputeResponsivePose(): void {
+    const framing = computeResponsiveFraming(this.aspect, this.baseFov);
+    this.effectiveFov = framing.fov;
+    if (framing.distanceScale === 1) {
+      this.effectivePosition.copy(this.basePosition);
+    } else {
+      this.effectivePosition
+        .subVectors(this.basePosition, this.baseTarget)
+        .multiplyScalar(framing.distanceScale)
+        .add(this.baseTarget);
+    }
+  }
+
   private restoreExactBaseCamera(): void {
-    this.camera.fov = this.baseFov;
-    this.camera.position.copy(this.basePosition);
+    this.recomputeResponsivePose();
+    this.camera.fov = this.effectiveFov;
+    this.camera.position.copy(this.effectivePosition);
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.baseTarget);
     this.camera.updateProjectionMatrix();
@@ -325,9 +375,10 @@ export class CameraController {
         blend = 1 - easeInOutQuad((progress - 0.78) / 0.22);
       }
 
-      this.camera.position.lerpVectors(this.basePosition, heroCamPos, blend);
+      const framing = computeResponsiveFraming(this.aspect, 37);
+      this.camera.position.lerpVectors(this.effectivePosition, heroCamPos, blend);
       const look = new THREE.Vector3().lerpVectors(this.baseTarget, heroTarget, blend);
-      this.camera.fov = THREE.MathUtils.lerp(this.baseFov, 37, blend);
+      this.camera.fov = THREE.MathUtils.lerp(this.effectiveFov, framing.fov, blend);
       const tilt = 0.026 * dirSign * blend;
       this.camera.up.set(Math.sin(tilt), Math.cos(tilt), 0);
       this.camera.lookAt(look);
@@ -341,8 +392,8 @@ export class CameraController {
       const arcAngle = THREE.MathUtils.lerp(-0.92, 0.0, easeInOutQuad(progress));
       const sweepPos = new THREE.Vector3(
         Math.sin(arcAngle) * 12.2 * sideSign,
-        THREE.MathUtils.lerp(5.2, this.basePosition.y, easeInOutQuad(progress)),
-        THREE.MathUtils.lerp(10.8 * sideSign, this.basePosition.z, easeInOutQuad(progress)),
+        THREE.MathUtils.lerp(5.2, this.effectivePosition.y, easeInOutQuad(progress)),
+        THREE.MathUtils.lerp(10.8 * sideSign, this.effectivePosition.z, easeInOutQuad(progress)),
       );
       const sweepTarget = new THREE.Vector3(
         0,
@@ -350,9 +401,10 @@ export class CameraController {
         THREE.MathUtils.lerp(-0.8 * sideSign, this.baseTarget.z, easeInOutQuad(progress)),
       );
       const blendTail = progress > 0.75 ? easeInOutQuad((progress - 0.75) / 0.25) : 0;
-      this.camera.position.lerpVectors(sweepPos, this.basePosition, blendTail);
+      const introStartFraming = computeResponsiveFraming(this.aspect, 42);
+      this.camera.position.lerpVectors(sweepPos, this.effectivePosition, blendTail);
       const look = new THREE.Vector3().lerpVectors(sweepTarget, this.baseTarget, blendTail);
-      this.camera.fov = THREE.MathUtils.lerp(42, this.baseFov, easeInOutQuad(progress));
+      this.camera.fov = THREE.MathUtils.lerp(introStartFraming.fov, this.effectiveFov, easeInOutQuad(progress));
       this.camera.up.set(0, 1, 0);
       this.camera.lookAt(look);
       this.camera.updateProjectionMatrix();
@@ -378,9 +430,10 @@ export class CameraController {
       } else if (progress > 0.72) {
         blend = 1 - easeInOutQuad((progress - 0.72) / 0.28);
       }
-      this.camera.position.lerpVectors(this.basePosition, celebCam, blend * 0.82);
+      const celebFraming = computeResponsiveFraming(this.aspect, 39);
+      this.camera.position.lerpVectors(this.effectivePosition, celebCam, blend * 0.82);
       const look = new THREE.Vector3().lerpVectors(this.baseTarget, celebTarget, blend * 0.82);
-      this.camera.fov = THREE.MathUtils.lerp(this.baseFov, 39, blend * 0.82);
+      this.camera.fov = THREE.MathUtils.lerp(this.effectiveFov, celebFraming.fov, blend * 0.82);
       this.camera.up.set(0, 1, 0);
       this.camera.lookAt(look);
       this.camera.updateProjectionMatrix();
@@ -442,11 +495,11 @@ export class CameraController {
       return;
     }
 
-    this.camera.fov = this.baseFov - fovDelta;
+    this.camera.fov = this.effectiveFov - fovDelta;
     this.camera.position.set(
-      this.basePosition.x + dx,
-      this.basePosition.y + dy,
-      this.basePosition.z,
+      this.effectivePosition.x + dx,
+      this.effectivePosition.y + dy,
+      this.effectivePosition.z,
     );
     this.camera.up.set(Math.sin(tilt), Math.cos(tilt), 0);
     this.camera.lookAt(this.baseTarget);
@@ -454,8 +507,27 @@ export class CameraController {
   }
 
   public resize(aspect: number): void {
-    this.camera.aspect = aspect;
-    this.camera.updateProjectionMatrix();
+    const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
+    this.aspect = safeAspect;
+    this.camera.aspect = safeAspect;
+    if (this.showcaseMode !== 'off') {
+      const framing = computeResponsiveFraming(this.aspect, this.baseFov);
+      const rawShowcaseFov =
+        this.showcaseMode === 'podium'
+          ? 40
+          : this.showcaseMode === 'arena_pan'
+            ? 44
+            : 43;
+      this.camera.fov = rawShowcaseFov + framing.showcaseFovBoost;
+      this.camera.updateProjectionMatrix();
+      return;
+    }
+    if (this.cinematicKind === 'none') {
+      this.restoreExactBaseCamera();
+    } else {
+      this.recomputeResponsivePose();
+      this.camera.updateProjectionMatrix();
+    }
   }
 
   /** 返回当前镜头基准朝向在地面 XZ 平面的前向与右向单位基向量（不受微震/演出影响） */

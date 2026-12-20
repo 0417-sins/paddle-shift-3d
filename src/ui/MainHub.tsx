@@ -127,6 +127,7 @@ export const MainHub: React.FC<MainHubProps> = ({
                   alt=""
                   loading="eager"
                   decoding="async"
+                  fetchPriority="high"
                   onError={handleImgLoadRetry}
                   className="hmc-art-img"
                 />

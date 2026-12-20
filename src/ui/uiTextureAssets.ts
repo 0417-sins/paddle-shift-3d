@@ -1,6 +1,15 @@
 import type React from 'react';
 import { AchievementRarity } from '../career/careerSystem';
+import {
+  CHARACTER_IDS,
+  CHARACTER_ROSTER,
+  CORE_PADDLES,
+  CORE_PADDLE_IDS,
+  PLAYABLE_CHARACTER_IDS,
+  getSignaturePaddleProfile,
+} from '../config/rosterConfig';
 import { ArenaThemeId } from '../types/gameTypes';
+import { loadSharedImageElement, preloadCutoutPortraits } from './cutoutImage';
 
 /**
  * 全局 3D 潮玩高饱和纯色 UI 美术贴图、体育馆全景与界面底纹注册表
@@ -9,7 +18,7 @@ import { ArenaThemeId } from '../types/gameTypes';
 export const UI_TEXTURES = {
   // 核心 3D 潮玩徽章、主封面全景、模式门户、双解说员与四大体育馆全景
   titleCoverBg: '/textures/qstyle/title_cover_bg.png',
-  titleEmblem: '/textures/qstyle/title_emblem.png',
+  titleEmblem: '/textures/qstyle/master_crown_title_emblem.png',
   vsBadge: '/textures/qstyle/vs_badge.png',
   pedestalCute: '/textures/qstyle/pedestal_cute.png',
   modeMasters: '/textures/qstyle/mode_masters.png',
@@ -78,43 +87,44 @@ export function getMedalEmblemUrl(rarity: AchievementRarity): string {
 }
 
 let preloaded = false;
+let criticalUiReadyPromise: Promise<void> | null = null;
 const preloadedUrlSet = new Set<string>();
 
-/** 带指数退避自动重试的单图预热，防止海外或弱网偶发超时导致二级界面裂图 */
-function warmSingleImage(url: string, maxRetries = 3): Promise<void> {
+/** 带指数退避自动重试与全局共享 Image 实例缓存的单图预热，杜绝与 CutoutImg 产生重复网络下载 */
+async function warmSingleImage(
+  url: string,
+  maxRetries = 3,
+  fetchPriority: 'high' | 'low' | 'auto' = 'auto',
+): Promise<void> {
   if (
     !url ||
     preloadedUrlSet.has(url) ||
     typeof window === 'undefined' ||
     typeof Image === 'undefined'
   ) {
-    return Promise.resolve();
+    return;
   }
-  return new Promise<void>((resolve) => {
-    let attempt = 0;
-    const tryLoad = () => {
-      const img = new Image();
-      img.decoding = 'async';
-      img.onload = () => {
-        preloadedUrlSet.add(url);
-        resolve();
-      };
-      img.onerror = () => {
-        attempt += 1;
-        if (attempt <= maxRetries) {
-          const delay = 450 * attempt;
-          window.setTimeout(() => {
-            tryLoad();
-          }, delay);
-        } else {
-          resolve();
-        }
-      };
-      const sep = url.includes('?') ? '&' : '?';
-      img.src = attempt === 0 ? url : `${url}${sep}_r=${attempt}`;
-    };
-    tryLoad();
+  const img = await loadSharedImageElement(url, maxRetries, fetchPriority);
+  if (img) {
+    preloadedUrlSet.add(url);
+  }
+}
+
+async function warmImagesWithConcurrency(
+  urls: ReadonlyArray<string>,
+  concurrency: number,
+  maxRetries: number,
+  fetchPriority: 'high' | 'low' | 'auto' = 'auto',
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, urls.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < urls.length) {
+      const nextUrl = urls[cursor++];
+      await warmSingleImage(nextUrl, maxRetries, fetchPriority);
+    }
   });
+  await Promise.all(workers);
 }
 
 /** React <img> 通用断线自动重试处理器（最多自动重拉 3 次并带缓存穿透参数） */
@@ -137,34 +147,78 @@ export function handleImgLoadRetry(
   }, 450 * nextTries);
 }
 
-/** 两波次优先级预热全部 UI 贴图与面板底纹：首屏与二级大厅四卡优先零延迟，其余贴图静默并发补齐 */
-export function preloadUiTextures(): void {
-  if (preloaded || typeof window === 'undefined' || typeof Image === 'undefined') {
-    return;
+/**
+ * 三波次严格优先级预热全部 UI 贴图与角色立绘：
+ * - 第 0 波（高优直通，仅 ~595KB）：首屏徽章 + 模式主大厅 5 张入口插画，返回就绪 Promise 阻塞后台非急需 3D GLB 抢占带宽；
+ * - 第 1 波（受控并发 4）：10 位全明星与机器 BOSS 头像立绘 + 局内计分板/解说席核心贴图；
+ * - 第 2 波（低优受控并发 3）：其余面板底纹、四大场馆横幅、球拍缩略图与勋章。
+ */
+export function preloadUiTextures(): Promise<void> {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') {
+    return Promise.resolve();
+  }
+  if (preloaded && criticalUiReadyPromise) {
+    return criticalUiReadyPromise;
   }
   preloaded = true;
 
-  // 第一波：首屏与二级模式大厅核心四卡 + 局内计分与解说席（最先完成，彻底杜绝进入二级界面空白）
-  const wave1 = [
+  const wave0 = [
     UI_TEXTURES.titleEmblem,
     UI_TEXTURES.modeMasters,
     UI_TEXTURES.modeWorldTour,
     UI_TEXTURES.modeOnlinePvp,
     UI_TEXTURES.modeTraining,
     UI_TEXTURES.modeCodex,
-    UI_TEXTURES.texScoreboardBg,
-    UI_TEXTURES.texCommentaryBg,
+  ];
+  const wave1 = [
+    ...CHARACTER_IDS.map((cid) => CHARACTER_ROSTER[cid].portraitUrl),
     UI_TEXTURES.commentatorLeft,
     UI_TEXTURES.commentatorRight,
+    ...PLAYABLE_CHARACTER_IDS.map(
+      (cid) => getSignaturePaddleProfile(cid).portraitUrl,
+    ),
+    UI_TEXTURES.vsBadge,
+    UI_TEXTURES.pedestalCute,
+    UI_TEXTURES.texScoreboardBg,
+    UI_TEXTURES.texCommentaryBg,
   ];
-  const wave1Set = new Set<string>(wave1);
-  const wave2 = Array.from(new Set(Object.values(UI_TEXTURES))).filter(
-    (u) => !wave1Set.has(u),
+  const earlySet = new Set<string>([...wave0, ...wave1]);
+  const wave2 = Array.from(
+    new Set<string>([
+      ...Object.values(UI_TEXTURES),
+      ...CORE_PADDLE_IDS.map((pid) => CORE_PADDLES[pid].portraitUrl),
+    ]),
+  ).filter((u) => !earlySet.has(u));
+
+  const wave0Done = Promise.all(
+    wave0.map((u) => warmSingleImage(u, 3, 'high')),
+  ).then(() => undefined);
+
+  // 首屏封面主标志与大厅 5 张入口卡片（wave0）完成后立即放行后台低优 3D 看台与场馆模型（2 并发），
+  // 同时 wave1 角色/解说员立绘以 3 并发并行预热（3 + 2 <= 5，始终预留同源空闲通道，首屏看台与二级界面双双秒出）
+  criticalUiReadyPromise = Promise.race([
+    wave0Done,
+    new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 1400);
+    }),
+  ]);
+
+  const wave1Done = wave0Done.then(() =>
+    warmImagesWithConcurrency(wave1, 3, 3, 'auto').then(() => {
+      window.setTimeout(() => {
+        preloadCutoutPortraits([
+          ...CHARACTER_IDS.map((cid) => CHARACTER_ROSTER[cid].portraitUrl),
+          ...PLAYABLE_CHARACTER_IDS.map(
+            (cid) => getSignaturePaddleProfile(cid).portraitUrl,
+          ),
+          UI_TEXTURES.pedestalCute,
+          UI_TEXTURES.vsBadge,
+        ]);
+      }, 60);
+    }),
   );
 
-  void Promise.all(wave1.map((u) => warmSingleImage(u, 3))).then(() => {
-    for (const u of wave2) {
-      void warmSingleImage(u, 2);
-    }
-  });
+  void wave1Done.then(() => warmImagesWithConcurrency(wave2, 2, 2, 'low'));
+
+  return criticalUiReadyPromise;
 }

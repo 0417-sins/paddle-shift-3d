@@ -273,6 +273,8 @@ export interface CareerProfile {
   tutorialSeen: boolean;
 }
 
+export type TouchControlsMode = 'auto' | 'on' | 'off';
+
 export interface UserSettingsProfile {
   masterVolume: number;
   bgmEnabled: boolean;
@@ -280,6 +282,7 @@ export interface UserSettingsProfile {
   uiSfxEnabled: boolean;
   cameraShakeEnabled: boolean;
   showAnnouncementCallouts: boolean;
+  touchControlsMode?: TouchControlsMode;
 }
 
 export interface LevelProgressInfo {
@@ -355,6 +358,7 @@ export function createDefaultUserSettings(): UserSettingsProfile {
     uiSfxEnabled: true,
     cameraShakeEnabled: true,
     showAnnouncementCallouts: true,
+    touchControlsMode: 'auto',
   };
 }
 
@@ -867,6 +871,12 @@ export function loadUserSettings(): UserSettingsProfile {
         typeof parsed.showAnnouncementCallouts === 'boolean'
           ? parsed.showAnnouncementCallouts
           : fallback.showAnnouncementCallouts,
+      touchControlsMode:
+        parsed.touchControlsMode === 'auto' ||
+        parsed.touchControlsMode === 'on' ||
+        parsed.touchControlsMode === 'off'
+          ? parsed.touchControlsMode
+          : fallback.touchControlsMode,
     };
   } catch {
     return fallback;

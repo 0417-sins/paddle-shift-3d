@@ -39,7 +39,10 @@ import {
   InputManager,
   InputSnapshot,
   StepInputBuffer,
+  VirtualHoldButton,
+  VirtualPulseAction,
   computeAimDirection,
+  computeMobileTouchAimDirection,
 } from '../input/inputManager';
 import { TournamentManager, TrialsManager } from '../modes/campaignModes';
 import {
@@ -66,13 +69,16 @@ import { EffectsRenderer, getShotTrailStyle } from '../render/effectsRenderer';
 import * as gltfModelAdapter from '../render/gltfModelAdapter';
 import {
   CustomModelSlot,
+  GlbLoadPriority,
   ScenePropSlot,
   buildNormalizedCharacterAsset,
   buildNormalizedPaddleAsset,
   buildNormalizedPropAsset,
   disposeObject3DResources,
   fetchAndParseGlbUrl,
+  fetchCachedGlbBuffer,
   parseGlbBuffer,
+  resolveModelUrl,
 } from '../render/gltfModelAdapter';
 import { PlayerRenderer } from '../render/playerRenderer';
 import { MatchRules } from '../rules/matchRules';
@@ -366,7 +372,39 @@ export class GameEngine {
     player: false,
     ai: false,
   };
+  private loadedRosterCharId: Record<Side, CharacterId | null> = {
+    player: null,
+    ai: null,
+  };
+  private loadedRosterPaddleId: Record<Side, CorePaddleId | null> = {
+    player: null,
+    ai: null,
+  };
+  private inflightRosterCharId: Record<Side, CharacterId | null> = {
+    player: null,
+    ai: null,
+  };
+  private inflightRosterPaddleId: Record<Side, CorePaddleId | null> = {
+    player: null,
+    ai: null,
+  };
+  private activeCharTasks: Record<Side, Promise<void>> = {
+    player: Promise.resolve(),
+    ai: Promise.resolve(),
+  };
+  private activePaddleTasks: Record<Side, Promise<void>> = {
+    player: Promise.resolve(),
+    ai: Promise.resolve(),
+  };
+  private manifestData: Partial<
+    Record<CustomModelSlot | 'paddle' | ManifestExtraSlot, string>
+  > | null = null;
+  private manifestConfigPromise: Promise<void> = Promise.resolve();
+  private manifestConfigPending = false;
+  private readonly loadedManifestSlots = new Set<string>();
+  private readonly inflightManifestSlots = new Map<string, Promise<void>>();
   private readonly onToggleLab?: () => void;
+  private resizeObserver: ResizeObserver | null = null;
   private disposed = false;
 
   constructor(container: HTMLElement, onToggleLab?: () => void) {
@@ -380,7 +418,14 @@ export class GameEngine {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    const isTouchOrCompact =
+      typeof window !== 'undefined' &&
+      ((typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches) ||
+        window.innerWidth <= 900);
+    this.renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, isTouchOrCompact ? 1.25 : 1.5),
+    );
     this.renderer.setSize(
       Math.max(1, container.clientWidth),
       Math.max(1, container.clientHeight),
@@ -423,8 +468,15 @@ export class GameEngine {
     });
 
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('orientationchange', this.handleResize);
+    window.visualViewport?.addEventListener('resize', this.handleResize);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver.observe(this.container);
+    }
 
-    this.syncRosterAndArenaVisuals();
+    // 首屏初始化时将后台环绕展示角色置为低优先级，把 100% 带宽优先让给首屏与模式大厅 UI 贴图
+    this.syncRosterAndArenaVisuals('low');
     this.applyModeSetup();
     void this.tryLoadManifestModels();
     this.lastFrameMs = performance.now();
@@ -525,6 +577,16 @@ export class GameEngine {
     ) {
       this.manualCharOverride = { player: false, ai: false };
       this.manualPaddleOverride = { player: false, ai: false };
+      this.loadedRosterCharId = { player: null, ai: null };
+      this.loadedRosterPaddleId = { player: null, ai: null };
+      this.inflightRosterCharId = { player: null, ai: null };
+      this.inflightRosterPaddleId = { player: null, ai: null };
+      this.bumpSlotLoadGen('player');
+      this.bumpSlotLoadGen('ai');
+      this.bumpSlotLoadGen('playerPaddle');
+      this.bumpSlotLoadGen('aiPaddle');
+      this.playerRenderer.clearHoverOverride();
+      this.aiRenderer.clearHoverOverride();
       this.playerRenderer.setCustomCharacterAsset(null);
       this.aiRenderer.setCustomCharacterAsset(null);
       this.playerRenderer.setCustomPaddleGroup(null);
@@ -537,7 +599,9 @@ export class GameEngine {
     (this.courtRenderer as StadiumCrowdCapable).setCrowdState?.(mood);
   }
 
-  private syncRosterAndArenaVisuals(): void {
+  private syncRosterAndArenaVisuals(
+    priority: GlbLoadPriority = 'high',
+  ): void {
     if (this.isCompetitiveMode()) {
       this.enforceOfficialCompetitiveLoadout();
     }
@@ -546,22 +610,131 @@ export class GameEngine {
     const aChar = getCharacterProfile(this.aiCharId);
     const aPad = getCorePaddleProfile(this.aiPaddleId);
 
+    if (!this.manualCharOverride.player) {
+      this.playerRenderer.clearHoverOverride();
+    }
+    if (!this.manualCharOverride.ai) {
+      this.aiRenderer.clearHoverOverride();
+    }
     this.playerRenderer.applyCharacterVisuals(pChar, pPad);
     this.aiRenderer.applyCharacterVisuals(aChar, aPad);
     this.courtRenderer.setArenaTheme(this.arenaTheme);
+    if (this.manifestData) {
+      void this.ensureArenaLandmarkLoaded(this.arenaTheme, 'low');
+    }
 
-    if (!this.manualCharOverride.player) {
-      void this.tryAutoLoadRosterChar('player', this.playerCharId);
+    this.syncSideCharacterSlot('player', this.playerCharId, priority);
+    this.syncSidePaddleSlot('player', this.playerPaddleId, priority);
+
+    if (this.isCompetitiveMode()) {
+      this.syncSideCharacterSlot('ai', this.aiCharId, priority);
+      this.syncSidePaddleSlot('ai', this.aiPaddleId, priority);
+    } else if (!this.manualCharOverride.ai) {
+      // 训练模式下 AI 隐藏：若残留其他角色旧模型则立即卸载，避免无谓下载或切回竞技时闪现旧角色
+      if (
+        this.loadedRosterCharId.ai !== null &&
+        this.loadedRosterCharId.ai !== this.aiCharId
+      ) {
+        this.bumpSlotLoadGen('ai');
+        this.inflightRosterCharId.ai = null;
+        this.loadedRosterCharId.ai = null;
+        this.aiRenderer.setCustomCharacterAsset(null);
+      }
+      if (
+        this.loadedRosterPaddleId.ai !== null &&
+        this.loadedRosterPaddleId.ai !== this.aiPaddleId
+      ) {
+        this.bumpSlotLoadGen('aiPaddle');
+        this.inflightRosterPaddleId.ai = null;
+        this.loadedRosterPaddleId.ai = null;
+        this.aiRenderer.setCustomPaddleGroup(null);
+      }
     }
-    if (!this.manualPaddleOverride.player) {
-      void this.tryAutoLoadRosterPaddle('player', this.playerPaddleId);
+  }
+
+  private syncSideCharacterSlot(
+    side: Side,
+    charId: CharacterId,
+    priority: GlbLoadPriority,
+  ): void {
+    if (this.manualCharOverride[side]) return;
+    const targetRenderer =
+      side === 'player' ? this.playerRenderer : this.aiRenderer;
+    const prof = getCharacterProfile(charId);
+
+    // 1. 当前目标角色已完整挂载：零重复请求、零闪烁直接保留
+    if (
+      this.loadedRosterCharId[side] === charId &&
+      targetRenderer.hasCustomCharacter()
+    ) {
+      return;
     }
-    if (!this.manualCharOverride.ai) {
-      void this.tryAutoLoadRosterChar('ai', this.aiCharId);
+
+    // 2. 当前目标角色正在加载中：绝不取消重来，必要时直接提权至高优先级
+    if (this.inflightRosterCharId[side] === charId) {
+      if (priority === 'high') {
+        void fetchCachedGlbBuffer(resolveModelUrl(prof.glbFileName), 'high');
+      }
+      return;
     }
-    if (!this.manualPaddleOverride.ai) {
-      void this.tryAutoLoadRosterPaddle('ai', this.aiPaddleId);
+
+    // 3. 目标角色已变更（例如从默认 baobao 切换为大师杯机器 BOSS bot_bobo）：
+    //    必须立即卸载旧角色的 3D 模型并重置悬浮属性，彻底杜绝新对局出现旧角色建模！
+    if (
+      this.loadedRosterCharId[side] !== null ||
+      targetRenderer.hasCustomCharacter()
+    ) {
+      targetRenderer.setCustomCharacterAsset(null);
     }
+    this.loadedRosterCharId[side] = null;
+    targetRenderer.clearHoverOverride();
+    const padId = side === 'player' ? this.playerPaddleId : this.aiPaddleId;
+    targetRenderer.applyCharacterVisuals(prof, getCorePaddleProfile(padId));
+
+    this.activeCharTasks[side] = this.tryAutoLoadRosterChar(
+      side,
+      charId,
+      priority,
+    );
+  }
+
+  private syncSidePaddleSlot(
+    side: Side,
+    paddleId: CorePaddleId,
+    priority: GlbLoadPriority,
+  ): void {
+    if (this.manualPaddleOverride[side]) return;
+    const targetRenderer =
+      side === 'player' ? this.playerRenderer : this.aiRenderer;
+    const prof = getCorePaddleProfile(paddleId);
+
+    if (
+      this.loadedRosterPaddleId[side] === paddleId &&
+      targetRenderer.hasCustomPaddle()
+    ) {
+      return;
+    }
+
+    if (this.inflightRosterPaddleId[side] === paddleId) {
+      if (priority === 'high') {
+        void fetchCachedGlbBuffer(resolveModelUrl(prof.glbFileName), 'high');
+      }
+      return;
+    }
+
+    if (
+      this.loadedRosterPaddleId[side] !== null ||
+      targetRenderer.hasCustomPaddle()
+    ) {
+      targetRenderer.setCustomPaddleGroup(null);
+    }
+    this.loadedRosterPaddleId[side] = null;
+
+    this.activePaddleTasks[side] = this.tryAutoLoadRosterPaddle(
+      side,
+      paddleId,
+      priority,
+    );
   }
 
   private bumpSlotLoadGen(slotKey: string): number {
@@ -573,80 +746,218 @@ export class GameEngine {
   private async tryAutoLoadRosterChar(
     side: Side,
     charId: CharacterId,
+    priority: GlbLoadPriority = 'high',
   ): Promise<void> {
     const slotKey = side === 'player' ? 'player' : 'ai';
     const reqGen = this.bumpSlotLoadGen(slotKey);
+    this.inflightRosterCharId[side] = charId;
     const prof = getCharacterProfile(charId);
     const targetRenderer =
       side === 'player' ? this.playerRenderer : this.aiRenderer;
-    if (this.missingGlbCache.has(prof.glbFileName)) {
-      targetRenderer.setCustomCharacterAsset(null);
-      return;
-    }
-    const gltf = await fetchAndParseGlbUrl(`/models/${prof.glbFileName}`);
-    if (this.disposed || this.slotLoadGen[slotKey] !== reqGen) {
-      if (gltf?.scene) disposeObject3DResources(gltf.scene);
-      return;
-    }
-    const currentId = side === 'player' ? this.playerCharId : this.aiCharId;
-    if (currentId !== charId || this.manualCharOverride[side]) {
-      if (gltf?.scene) disposeObject3DResources(gltf.scene);
-      return;
-    }
-    if (!gltf) {
-      this.missingGlbCache.add(prof.glbFileName);
-      targetRenderer.setCustomCharacterAsset(null);
-      return;
-    }
     try {
-      targetRenderer.setCustomCharacterAsset(
-        buildNormalizedCharacterAsset(
+      const gltf = await fetchAndParseGlbUrl(
+        resolveModelUrl(prof.glbFileName),
+        priority,
+      );
+      if (this.disposed || this.slotLoadGen[slotKey] !== reqGen) {
+        if (gltf?.scene) disposeObject3DResources(gltf.scene);
+        return;
+      }
+      const currentId = side === 'player' ? this.playerCharId : this.aiCharId;
+      if (currentId !== charId || this.manualCharOverride[side]) {
+        if (gltf?.scene) disposeObject3DResources(gltf.scene);
+        return;
+      }
+      if (!gltf) {
+        // 官方角色 GLB 偶发网络波动绝不写入 missingGlbCache 永久拉黑，允许后续对局自动重试恢复
+        targetRenderer.setCustomCharacterAsset(null);
+        this.loadedRosterCharId[side] = null;
+        return;
+      }
+      try {
+        const asset = buildNormalizedCharacterAsset(
           gltf,
           prof.isHover ? 1.06 : 1.28,
           prof.isHover ? 'hover_mecha' : 'humanoid',
-        ),
-      );
-      targetRenderer.setHoverMode(prof.isHover);
-    } catch {
-      disposeObject3DResources(gltf.scene);
-      targetRenderer.setCustomCharacterAsset(null);
+        );
+        const padId = side === 'player' ? this.playerPaddleId : this.aiPaddleId;
+        targetRenderer.clearHoverOverride();
+        targetRenderer.applyCharacterVisuals(prof, getCorePaddleProfile(padId));
+        targetRenderer.setCustomCharacterAsset(asset);
+        this.loadedRosterCharId[side] = charId;
+      } catch {
+        disposeObject3DResources(gltf.scene);
+        targetRenderer.setCustomCharacterAsset(null);
+        this.loadedRosterCharId[side] = null;
+      }
+    } finally {
+      if (
+        this.slotLoadGen[slotKey] === reqGen &&
+        this.inflightRosterCharId[side] === charId
+      ) {
+        this.inflightRosterCharId[side] = null;
+      }
     }
   }
 
   private async tryAutoLoadRosterPaddle(
     side: Side,
     paddleId: CorePaddleId,
+    priority: GlbLoadPriority = 'high',
   ): Promise<void> {
     const slotKey = side === 'player' ? 'playerPaddle' : 'aiPaddle';
     const reqGen = this.bumpSlotLoadGen(slotKey);
+    this.inflightRosterPaddleId[side] = paddleId;
     const prof = getCorePaddleProfile(paddleId);
     const targetRenderer =
       side === 'player' ? this.playerRenderer : this.aiRenderer;
-    if (this.missingGlbCache.has(prof.glbFileName)) {
-      targetRenderer.setCustomPaddleGroup(null);
-      return;
-    }
-    const gltf = await fetchAndParseGlbUrl(`/models/${prof.glbFileName}`);
-    if (this.disposed || this.slotLoadGen[slotKey] !== reqGen) {
-      if (gltf?.scene) disposeObject3DResources(gltf.scene);
-      return;
-    }
-    const currentId = side === 'player' ? this.playerPaddleId : this.aiPaddleId;
-    if (currentId !== paddleId || this.manualPaddleOverride[side]) {
-      if (gltf?.scene) disposeObject3DResources(gltf.scene);
-      return;
-    }
-    if (!gltf) {
-      this.missingGlbCache.add(prof.glbFileName);
-      targetRenderer.setCustomPaddleGroup(null);
-      return;
-    }
     try {
-      targetRenderer.setCustomPaddleGroup(buildNormalizedPaddleAsset(gltf));
-    } catch {
-      disposeObject3DResources(gltf.scene);
-      targetRenderer.setCustomPaddleGroup(null);
+      const gltf = await fetchAndParseGlbUrl(
+        resolveModelUrl(prof.glbFileName),
+        priority,
+      );
+      if (this.disposed || this.slotLoadGen[slotKey] !== reqGen) {
+        if (gltf?.scene) disposeObject3DResources(gltf.scene);
+        return;
+      }
+      const currentId =
+        side === 'player' ? this.playerPaddleId : this.aiPaddleId;
+      if (currentId !== paddleId || this.manualPaddleOverride[side]) {
+        if (gltf?.scene) disposeObject3DResources(gltf.scene);
+        return;
+      }
+      if (!gltf) {
+        targetRenderer.setCustomPaddleGroup(null);
+        this.loadedRosterPaddleId[side] = null;
+        return;
+      }
+      try {
+        targetRenderer.setCustomPaddleGroup(buildNormalizedPaddleAsset(gltf));
+        this.loadedRosterPaddleId[side] = paddleId;
+      } catch {
+        disposeObject3DResources(gltf.scene);
+        targetRenderer.setCustomPaddleGroup(null);
+        this.loadedRosterPaddleId[side] = null;
+      }
+    } finally {
+      if (
+        this.slotLoadGen[slotKey] === reqGen &&
+        this.inflightRosterPaddleId[side] === paddleId
+      ) {
+        this.inflightRosterPaddleId[side] = null;
+      }
     }
+  }
+
+  /** 检查当前对局出战角色、本命球拍、匹克球（及训练馆发球机）的真实 3D GLB 是否均已挂载就绪 */
+  public areActiveActorsReady(): boolean {
+    if (this.manifestConfigPending) {
+      return false;
+    }
+    const playerCharReady =
+      this.manualCharOverride.player ||
+      (this.loadedRosterCharId.player === this.playerCharId &&
+        this.playerRenderer.hasCustomCharacter());
+    const playerPaddleReady =
+      this.manualPaddleOverride.player ||
+      (this.loadedRosterPaddleId.player === this.playerPaddleId &&
+        this.playerRenderer.hasCustomPaddle());
+    if (!playerCharReady || !playerPaddleReady) {
+      return false;
+    }
+
+    if (
+      this.manifestData?.pickleball?.trim() &&
+      !this.loadedManifestSlots.has('pickleball')
+    ) {
+      return false;
+    }
+
+    if (this.isCompetitiveMode()) {
+      const aiCharReady =
+        this.manualCharOverride.ai ||
+        (this.loadedRosterCharId.ai === this.aiCharId &&
+          this.aiRenderer.hasCustomCharacter());
+      const aiPaddleReady =
+        this.manualPaddleOverride.ai ||
+        (this.loadedRosterPaddleId.ai === this.aiPaddleId &&
+          this.aiRenderer.hasCustomPaddle());
+      if (!aiCharReady || !aiPaddleReady) {
+        return false;
+      }
+    } else if (
+      this.manifestData?.machine?.trim() &&
+      !this.loadedManifestSlots.has('machine')
+    ) {
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * 以最高网络优先级拉取并等待当前对局所需的角色、本命球拍、匹克球（与训练发球机及核心场边道具）真实 3D 模型挂载完毕，
+   * 彻底杜绝开赛瞬间闪现早期胶囊/圆球程序化原型建模；带超时熔断保护以兼容无静态服务的离线测试环境。
+   */
+  public async waitForActiveActorsReady(timeoutMs = 12000): Promise<boolean> {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    const timeoutGuard = new Promise<void>((resolve) => {
+      timerId = setTimeout(() => {
+        timedOut = true;
+        resolve();
+      }, Math.max(100, timeoutMs));
+    });
+
+    try {
+      if (this.manifestConfigPending) {
+        await Promise.race([this.manifestConfigPromise, timeoutGuard]);
+      }
+      this.syncRosterAndArenaVisuals('high');
+      const actorTasks: Promise<unknown>[] = [
+        this.activeCharTasks.player,
+        this.activePaddleTasks.player,
+        this.ensureManifestSlotLoaded('pickleball', 'high'),
+      ];
+      if (this.isCompetitiveMode()) {
+        actorTasks.push(this.activeCharTasks.ai, this.activePaddleTasks.ai);
+      } else {
+        actorTasks.push(this.ensureManifestSlotLoaded('machine', 'high'));
+      }
+
+      await Promise.race([Promise.allSettled(actorTasks), timeoutGuard]);
+
+      // 主角与球拍挂载完毕后，若尚有充裕时间预算，顺势高优拉取场边主裁/裁判椅/遮阳伞/长椅，确保进场第一帧球场内也零老原型！
+      if (!timedOut && this.manifestData) {
+        const coreProps: Array<ScenePropSlot | ManifestExtraSlot> = [
+          'chair',
+          'umpire',
+          'parasol',
+          'bench',
+          'stadiumSeat',
+        ];
+        const missingCoreProps = coreProps.filter(
+          (slot) =>
+            Boolean(this.manifestData?.[slot]?.trim()) &&
+            !this.loadedManifestSlots.has(slot),
+        );
+        if (missingCoreProps.length > 0) {
+          await Promise.race([
+            Promise.allSettled(
+              missingCoreProps.map((slot) =>
+                this.ensureManifestSlotLoaded(slot, 'high'),
+              ),
+            ),
+            timeoutGuard,
+          ]);
+        }
+      }
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    }
+    return this.areActiveActorsReady();
   }
 
   private getPlayerReachProfile(profile: DifficultyProfile): ReachProfile {
@@ -740,6 +1051,8 @@ export class GameEngine {
     ) {
       const res = this.tournamentMgr.onMatchFinished(playerWon);
       if (res === 'champion') {
+        void this.ensureManifestSlotLoaded('podium', 'high');
+        void this.ensureManifestSlotLoaded('trophy', 'high');
         this.showPodium = true;
         this.cameraController.setShowcaseMode('podium');
         this.player.pos = { x: -0.18, y: 0.55, z: 2.2 };
@@ -901,6 +1214,7 @@ export class GameEngine {
     this.windPhase = 0;
     this.portalPhase = 0;
     this.courtRenderer.setArenaTheme(theme);
+    void this.ensureArenaLandmarkLoaded(theme, 'low');
     this.statusBanner = `已切换赛场：${ARENA_THEMES[theme].name}（${ARENA_THEMES[theme].dynamicMechanicTitle}）`;
     this.emitSnapshot();
   }
@@ -908,6 +1222,7 @@ export class GameEngine {
   /** 赛前导播台仅预览 3D 球场布景，不改写正在挂起中的对局状态 */
   public previewArenaBackdrop(theme: ArenaThemeId): void {
     this.courtRenderer.setArenaTheme(theme);
+    void this.ensureArenaLandmarkLoaded(theme, 'low');
   }
 
   public setDynamicCourtEnabled(enabled: boolean): void {
@@ -1373,6 +1688,7 @@ export class GameEngine {
       this.matchRules.resetMatch('player');
       this.setupMatchPoint();
     } else {
+      void this.ensureManifestSlotLoaded('machine', 'high');
       this.courtRenderer.setMachineVisible(true);
       this.courtRenderer.setServiceTargetHighlight(null);
       this.aiRenderer.setVisible(false);
@@ -2086,34 +2402,193 @@ export class GameEngine {
     this.emitSnapshot();
   }
 
+  private getLandmarkSlotForArena(theme: ArenaThemeId): ArenaExtraPropSlot {
+    switch (theme) {
+      case 'bamboo_courtyard':
+        return 'lantern';
+      case 'crimson_arena':
+        return 'torch';
+      case 'cyber_rooftop':
+        return 'neonRing';
+      case 'sunshine_coast':
+      default:
+        return 'palm';
+    }
+  }
+
+  private async ensureArenaLandmarkLoaded(
+    theme: ArenaThemeId,
+    priority: GlbLoadPriority = 'low',
+  ): Promise<void> {
+    await this.ensureManifestSlotLoaded(
+      this.getLandmarkSlotForArena(theme),
+      priority,
+    );
+  }
+
+  private async ensureManifestSlotLoaded(
+    slot: ScenePropSlot | ManifestExtraSlot,
+    priority: GlbLoadPriority = 'low',
+  ): Promise<void> {
+    if (this.disposed || this.loadedManifestSlots.has(slot)) return;
+
+    await this.manifestConfigPromise;
+    if (this.disposed || this.loadedManifestSlots.has(slot)) return;
+
+    const rawFile = this.manifestData?.[slot]?.trim();
+    if (!rawFile) return;
+
+    const url = resolveModelUrl(rawFile);
+    if (!url) return;
+
+    const existing = this.inflightManifestSlots.get(slot);
+    if (existing) {
+      if (priority === 'high') {
+        void fetchCachedGlbBuffer(url, 'high');
+      }
+      await existing;
+      return;
+    }
+
+    const propHeights: Record<ScenePropSlot, number> = {
+      umpire: 0.92,
+      chair: 2.15,
+      machine: 0.98,
+      bench: 0.85,
+      parasol: 2.45,
+      tree: 2.65,
+    };
+    const propYaws: Partial<Record<ScenePropSlot, number>> = {
+      bench: (-113.5 * Math.PI) / 180,
+    };
+
+    const task = (async () => {
+      const gltf = await fetchAndParseGlbUrl(url, priority);
+      if (!gltf) return;
+      if (this.disposed) {
+        disposeObject3DResources(gltf.scene);
+        return;
+      }
+
+      const courtCap = this.courtRenderer as StadiumCrowdCapable;
+      try {
+        if (slot === 'umpire') {
+          this.courtRenderer.setCustomUmpireAsset(
+            buildNormalizedCharacterAsset(
+              gltf,
+              propHeights.umpire,
+              'humanoid',
+            ),
+          );
+        } else if (
+          slot === 'chair' ||
+          slot === 'machine' ||
+          slot === 'bench' ||
+          slot === 'parasol' ||
+          slot === 'tree'
+        ) {
+          this.courtRenderer.setCustomSceneProp(
+            slot,
+            buildNormalizedPropAsset(gltf, propHeights[slot], propYaws[slot]),
+          );
+        } else if (slot === 'stadiumSeat') {
+          courtCap.setCustomStadiumSeatModel?.(gltf);
+        } else if (
+          slot === 'spectatorA' ||
+          slot === 'spectatorB' ||
+          slot === 'spectatorC'
+        ) {
+          // 离线骨骼烘焙前主动让出一帧宏任务，确保首屏与菜单点击交互全程丝滑零卡顿
+          await new Promise<void>((r) => setTimeout(r, 0));
+          if (this.disposed) {
+            disposeObject3DResources(gltf.scene);
+            return;
+          }
+          const variantIndex: 0 | 1 | 2 =
+            slot === 'spectatorA' ? 0 : slot === 'spectatorB' ? 1 : 2;
+          courtCap.setCustomSpectatorVariant?.(variantIndex, gltf);
+        } else if (slot === 'pickleball') {
+          const ballBuilder = (
+            gltfModelAdapter as {
+              buildNormalizedBallAsset?: (
+                g: GLTF,
+                targetDiameterM?: number,
+              ) => THREE.Group;
+            }
+          ).buildNormalizedBallAsset;
+          if (!ballBuilder) {
+            disposeObject3DResources(gltf.scene);
+            return;
+          }
+          (this.ballRenderer as CustomBallCapable).setCustomBallGroup?.(
+            ballBuilder(gltf),
+          );
+        } else {
+          const extraSlot = slot as ArenaExtraPropSlot;
+          const targetHeight = ARENA_EXTRA_PROP_HEIGHTS[extraSlot];
+          courtCap.setCustomArenaExtraProp?.(
+            extraSlot,
+            buildNormalizedPropAsset(gltf, targetHeight),
+          );
+        }
+        this.loadedManifestSlots.add(slot);
+      } catch {
+        disposeObject3DResources(gltf.scene);
+      }
+    })().finally(() => {
+      this.inflightManifestSlots.delete(slot);
+    });
+
+    this.inflightManifestSlots.set(slot, task);
+    await task;
+  }
+
   private async tryLoadManifestModels(): Promise<void> {
+    let resolveConfig!: () => void;
+    this.manifestConfigPending = true;
+    this.manifestConfigPromise = new Promise<void>((resolve) => {
+      resolveConfig = () => {
+        this.manifestConfigPending = false;
+        resolve();
+      };
+    });
+
     try {
       const res = await fetch('/models/manifest.json');
-      if (!res.ok) return;
+      if (!res.ok) {
+        resolveConfig();
+        return;
+      }
       const manifest = (await res.json()) as Partial<
         Record<CustomModelSlot | 'paddle' | ManifestExtraSlot, string>
       >;
-      if (this.disposed) return;
+      if (this.disposed) {
+        resolveConfig();
+        return;
+      }
+      this.manifestData = manifest;
+      resolveConfig();
 
-      const tasks: Promise<void>[] = [];
+      const customTasks: Promise<void>[] = [];
       const loadUrl = (rawFile: string | undefined): string | null => {
         const trimmed = rawFile?.trim();
-        return trimmed ? `/models/${trimmed}` : null;
+        return trimmed ? resolveModelUrl(trimmed) : null;
       };
 
       const playerUrl = loadUrl(manifest.player);
       if (playerUrl && manifest.player) {
         const fileName = manifest.player;
-        tasks.push(
+        customTasks.push(
           (async () => {
             const isHoverBot = /bot|hover|robot|drone|mecha|pixie/i.test(fileName);
-            const gltf = await fetchAndParseGlbUrl(playerUrl);
+            const gltf = await fetchAndParseGlbUrl(playerUrl, 'high');
             if (!gltf) return;
             if (this.disposed) {
               disposeObject3DResources(gltf.scene);
               return;
             }
             try {
+              this.manualCharOverride.player = true;
               this.playerRenderer.setCustomCharacterAsset(
                 buildNormalizedCharacterAsset(
                   gltf,
@@ -2132,16 +2607,17 @@ export class GameEngine {
       const aiUrl = loadUrl(manifest.ai);
       if (aiUrl && manifest.ai) {
         const fileName = manifest.ai;
-        tasks.push(
+        customTasks.push(
           (async () => {
             const isHoverBot = /bot|hover|robot|drone|mecha|pixie/i.test(fileName);
-            const gltf = await fetchAndParseGlbUrl(aiUrl);
+            const gltf = await fetchAndParseGlbUrl(aiUrl, 'high');
             if (!gltf) return;
             if (this.disposed) {
               disposeObject3DResources(gltf.scene);
               return;
             }
             try {
+              this.manualCharOverride.ai = true;
               this.aiRenderer.setCustomCharacterAsset(
                 buildNormalizedCharacterAsset(
                   gltf,
@@ -2159,15 +2635,16 @@ export class GameEngine {
 
       const pPaddleUrl = loadUrl(manifest.playerPaddle || manifest.paddle);
       if (pPaddleUrl) {
-        tasks.push(
+        customTasks.push(
           (async () => {
-            const gltfP = await fetchAndParseGlbUrl(pPaddleUrl);
+            const gltfP = await fetchAndParseGlbUrl(pPaddleUrl, 'high');
             if (!gltfP) return;
             if (this.disposed) {
               disposeObject3DResources(gltfP.scene);
               return;
             }
             try {
+              this.manualPaddleOverride.player = true;
               this.playerRenderer.setCustomPaddleGroup(
                 buildNormalizedPaddleAsset(gltfP),
               );
@@ -2180,15 +2657,16 @@ export class GameEngine {
 
       const aPaddleUrl = loadUrl(manifest.aiPaddle || manifest.paddle);
       if (aPaddleUrl) {
-        tasks.push(
+        customTasks.push(
           (async () => {
-            const gltfA = await fetchAndParseGlbUrl(aPaddleUrl);
+            const gltfA = await fetchAndParseGlbUrl(aPaddleUrl, 'high');
             if (!gltfA) return;
             if (this.disposed) {
               disposeObject3DResources(gltfA.scene);
               return;
             }
             try {
+              this.manualPaddleOverride.ai = true;
               this.aiRenderer.setCustomPaddleGroup(
                 buildNormalizedPaddleAsset(gltfA),
               );
@@ -2199,168 +2677,49 @@ export class GameEngine {
         );
       }
 
-      const propHeights: Record<ScenePropSlot, number> = {
-        umpire: 0.92,
-        chair: 2.15,
-        machine: 0.98,
-        bench: 0.85,
-        parasol: 2.45,
-        tree: 2.65,
-      };
-      // scene_bench.glb 原始建模沿斜角烘焙（OBB 主轴 66.5°），施加 -113.5° 偏航校正使其严格平行右侧边线且椅背朝外、座面正对球场
-      const propYaws: Partial<Record<ScenePropSlot, number>> = {
-        bench: (-113.5 * Math.PI) / 180,
-      };
-      for (const pSlot of Object.keys(propHeights) as ScenePropSlot[]) {
-        const propUrl = loadUrl(manifest[pSlot]);
-        if (!propUrl) continue;
-        tasks.push(
-          (async () => {
-            const gltfProp = await fetchAndParseGlbUrl(propUrl);
-            if (!gltfProp) return;
-            if (this.disposed) {
-              disposeObject3DResources(gltfProp.scene);
-              return;
-            }
-            try {
-              if (pSlot === 'umpire') {
-                // 裁判员启用运行时人形骨骼绑定，自然屈膝端坐于高脚裁判椅上并转头追球/举臂判罚
-                this.courtRenderer.setCustomUmpireAsset(
-                  buildNormalizedCharacterAsset(
-                    gltfProp,
-                    propHeights.umpire,
-                    'humanoid',
-                  ),
-                );
-              } else {
-                this.courtRenderer.setCustomSceneProp(
-                  pSlot,
-                  buildNormalizedPropAsset(
-                    gltfProp,
-                    propHeights[pSlot],
-                    propYaws[pSlot],
-                  ),
-                );
-              }
-            } catch {
-              disposeObject3DResources(gltfProp.scene);
-            }
-          })(),
-        );
-      }
-
-      const courtCap = this.courtRenderer as StadiumCrowdCapable;
-      const stadiumSeatUrl = loadUrl(manifest.stadiumSeat);
-      if (stadiumSeatUrl) {
-        tasks.push(
-          (async () => {
-            const gltfSeat = await fetchAndParseGlbUrl(stadiumSeatUrl);
-            if (!gltfSeat) return;
-            if (this.disposed) {
-              disposeObject3DResources(gltfSeat.scene);
-              return;
-            }
-            try {
-              courtCap.setCustomStadiumSeatModel?.(gltfSeat);
-            } catch {
-              disposeObject3DResources(gltfSeat.scene);
-            }
-          })(),
-        );
-      }
-
-      // 新增 3 款观众 3D 变体（spectatorA/B/C -> InstancedMesh 168 席位自动换装）
-      const spectatorEntries: Array<{
-        key: 'spectatorA' | 'spectatorB' | 'spectatorC';
-        variantIndex: 0 | 1 | 2;
-      }> = [
-        { key: 'spectatorA', variantIndex: 0 },
-        { key: 'spectatorB', variantIndex: 1 },
-        { key: 'spectatorC', variantIndex: 2 },
+      // 分阶有序加载体育馆 3D 资产（受底层低优 2 并发队列节流，全程让路给首屏 UI 贴图与出战角色）：
+      // 第一阶段：优先挂载当前可见核心球场设施、看台座椅/观众与当前场馆地标
+      const activeLandmark = this.getLandmarkSlotForArena(this.arenaTheme);
+      const stage1Order: Array<ScenePropSlot | ManifestExtraSlot> = [
+        'pickleball',
+        'stadiumSeat',
+        'chair',
+        'umpire',
+        'parasol',
+        'bench',
+        activeLandmark,
+        'spectatorA',
+        'spectatorB',
+        'spectatorC',
+        'billboard',
+        'scoreboard',
+        'tree',
       ];
-      for (const entry of spectatorEntries) {
-        const specUrl = loadUrl(manifest[entry.key]);
-        if (!specUrl) continue;
-        tasks.push(
-          (async () => {
-            const gltfSpec = await fetchAndParseGlbUrl(specUrl);
-            if (!gltfSpec) return;
-            if (this.disposed) {
-              disposeObject3DResources(gltfSpec.scene);
-              return;
-            }
-            try {
-              courtCap.setCustomSpectatorVariant?.(entry.variantIndex, gltfSpec);
-            } catch {
-              disposeObject3DResources(gltfSpec.scene);
-            }
-          })(),
-        );
-      }
+      // 第二阶段：后台空闲静默补齐其余场馆专属地标、发球机与总决赛领奖台（若中途切到对应模式/场馆则自动插队高优加载）
+      const allLandmarks: ArenaExtraPropSlot[] = [
+        'palm',
+        'lantern',
+        'torch',
+        'neonRing',
+      ];
+      const stage2Order: Array<ScenePropSlot | ManifestExtraSlot> = [
+        ...allLandmarks.filter((s) => s !== activeLandmark),
+        'machine',
+        'trophy',
+        'podium',
+      ];
 
-      // 新增专属 3D 匹克球模型（pickleball -> BallRenderer.setCustomBallGroup）
-      const ballUrl = loadUrl(manifest.pickleball);
-      if (ballUrl) {
-        tasks.push(
-          (async () => {
-            const gltfBall = await fetchAndParseGlbUrl(ballUrl);
-            if (!gltfBall) return;
-            if (this.disposed) {
-              disposeObject3DResources(gltfBall.scene);
-              return;
-            }
-            const ballBuilder = (
-              gltfModelAdapter as {
-                buildNormalizedBallAsset?: (
-                  gltf: GLTF,
-                  targetDiameterM?: number,
-                ) => THREE.Group;
-              }
-            ).buildNormalizedBallAsset;
-            if (!ballBuilder) {
-              disposeObject3DResources(gltfBall.scene);
-              return;
-            }
-            try {
-              (this.ballRenderer as CustomBallCapable).setCustomBallGroup?.(
-                ballBuilder(gltfBall),
-              );
-            } catch {
-              disposeObject3DResources(gltfBall.scene);
-            }
-          })(),
-        );
-      }
+      await Promise.allSettled([
+        ...customTasks,
+        ...stage1Order.map((slot) => this.ensureManifestSlotLoaded(slot, 'low')),
+      ]);
+      if (this.disposed) return;
 
-      // 新增 8 大体育馆地标与赛事道具（billboard / trophy / podium / scoreboard / lantern / palm / torch / neonRing）
-      for (const extraSlot of Object.keys(
-        ARENA_EXTRA_PROP_HEIGHTS,
-      ) as ArenaExtraPropSlot[]) {
-        const extraUrl = loadUrl(manifest[extraSlot]);
-        if (!extraUrl) continue;
-        const targetHeight = ARENA_EXTRA_PROP_HEIGHTS[extraSlot];
-        tasks.push(
-          (async () => {
-            const gltfExtra = await fetchAndParseGlbUrl(extraUrl);
-            if (!gltfExtra) return;
-            if (this.disposed) {
-              disposeObject3DResources(gltfExtra.scene);
-              return;
-            }
-            try {
-              courtCap.setCustomArenaExtraProp?.(
-                extraSlot,
-                buildNormalizedPropAsset(gltfExtra, targetHeight),
-              );
-            } catch {
-              disposeObject3DResources(gltfExtra.scene);
-            }
-          })(),
-        );
-      }
-
-      await Promise.allSettled(tasks);
+      await Promise.allSettled(
+        stage2Order.map((slot) => this.ensureManifestSlotLoaded(slot, 'low')),
+      );
     } catch {
+      resolveConfig();
       // 未配置外部模型清单时默认使用内置双关节高精潮玩模型
     }
   }
@@ -2406,6 +2765,8 @@ export class GameEngine {
           isHoverBot ? 'hover_mecha' : 'humanoid',
         );
         this.manualCharOverride.player = true;
+        this.loadedRosterCharId.player = null;
+        this.inflightRosterCharId.player = null;
         this.playerRenderer.setCustomCharacterAsset(asset);
         this.playerRenderer.setHoverMode(isHoverBot);
         this.statusBanner = `已实时装入玩家 3D 模型：${file.name}${isHoverBot ? '（磁悬浮模式）' : ''}`;
@@ -2416,17 +2777,23 @@ export class GameEngine {
           isHoverBot ? 'hover_mecha' : 'humanoid',
         );
         this.manualCharOverride.ai = true;
+        this.loadedRosterCharId.ai = null;
+        this.inflightRosterCharId.ai = null;
         this.aiRenderer.setCustomCharacterAsset(asset);
         this.aiRenderer.setHoverMode(isHoverBot);
         this.statusBanner = `已实时装入对手 3D 模型：${file.name}${isHoverBot ? '（磁悬浮模式）' : ''}`;
       } else if (slot === 'playerPaddle') {
         const padAsset = buildNormalizedPaddleAsset(gltf);
         this.manualPaddleOverride.player = true;
+        this.loadedRosterPaddleId.player = null;
+        this.inflightRosterPaddleId.player = null;
         this.playerRenderer.setCustomPaddleGroup(padAsset);
         this.statusBanner = `已实时装入玩家实验球拍：${file.name}`;
       } else if (slot === 'aiPaddle') {
         const padAsset = buildNormalizedPaddleAsset(gltf);
         this.manualPaddleOverride.ai = true;
+        this.loadedRosterPaddleId.ai = null;
+        this.inflightRosterPaddleId.ai = null;
         this.aiRenderer.setCustomPaddleGroup(padAsset);
         this.statusBanner = `已实时装入对手实验球拍：${file.name}`;
       } else if (slot === 'umpire') {
@@ -2488,14 +2855,23 @@ export class GameEngine {
   public resetCustomModels(): void {
     this.manualCharOverride = { player: false, ai: false };
     this.manualPaddleOverride = { player: false, ai: false };
+    this.loadedRosterCharId = { player: null, ai: null };
+    this.loadedRosterPaddleId = { player: null, ai: null };
+    this.inflightRosterCharId = { player: null, ai: null };
+    this.inflightRosterPaddleId = { player: null, ai: null };
+    this.loadedManifestSlots.clear();
+    this.inflightManifestSlots.clear();
     this.missingGlbCache.clear();
+    this.playerRenderer.clearHoverOverride();
+    this.aiRenderer.clearHoverOverride();
     this.playerRenderer.setCustomCharacterAsset(null);
     this.aiRenderer.setCustomCharacterAsset(null);
     this.playerRenderer.setCustomPaddleGroup(null);
     this.aiRenderer.setCustomPaddleGroup(null);
-    this.syncRosterAndArenaVisuals();
     this.courtRenderer.resetCustomSceneProps();
     this.resetExtraManifestAssets();
+    this.syncRosterAndArenaVisuals('high');
+    void this.tryLoadManifestModels();
     this.statusBanner = '已恢复全部内置全明星角色、共鸣球拍与赛场道具';
     this.emitSnapshot();
   }
@@ -2511,6 +2887,37 @@ export class GameEngine {
     } else {
       this.aiRenderer.setHoverMode(enabled);
     }
+  }
+
+  /** 手机触控虚拟手柄桥接接口：支持双拇指摇杆、长按蓄力、滑动瞄准与单帧技能触发 */
+  public setTouchControlsEnabled(enabled: boolean): void {
+    this.inputManager.setTouchControlsEnabled(enabled);
+  }
+
+  public setVirtualMove(moveX: number, moveZ: number, sprint: boolean): void {
+    this.inputManager.setVirtualMove(moveX, moveZ, sprint);
+  }
+
+  public setVirtualButton(btn: VirtualHoldButton, down: boolean): void {
+    if (down) this.soundEngine.unlock();
+    this.inputManager.setVirtualButton(btn, down);
+  }
+
+  public triggerVirtualAction(action: VirtualPulseAction): void {
+    this.soundEngine.unlock();
+    this.inputManager.triggerVirtualAction(action);
+  }
+
+  public setVirtualAim(aimX: number, aimForward = 1): void {
+    this.inputManager.setVirtualAim(aimX, aimForward);
+  }
+
+  public clearVirtualAim(): void {
+    this.inputManager.clearVirtualAim();
+  }
+
+  public clearVirtualInputs(): void {
+    this.inputManager.clearVirtualInputs();
   }
 
   private spawnMachineFeed(): void {
@@ -2542,6 +2949,50 @@ export class GameEngine {
       heavy: '重炮破防球（按住 E 练习完美弹反）',
     };
     this.statusBanner = `全息发球：${kindNames[res.feedKind]} · 左键抽扣 / 右键放短高吊 / C 侧旋`;
+  }
+
+  private resolveActiveAimDirection(
+    input: InputSnapshot,
+    cameraBasis: ReturnType<CameraController['getBasisXZ']>,
+  ): Vec3 {
+    const isGuest =
+      this.gameMode === 'online_pvp' && this.onlineSession?.role === 'guest';
+    const actor = isGuest ? this.aiPlayer : this.player;
+
+    if (input.isTouchInputMode) {
+      if (input.virtualAimActive || !input.hasPointerMoved) {
+        const isServe =
+          actor.phase === 'serve_ready' ||
+          Boolean(actor.lockedIsServe) ||
+          (this.isCompetitiveMode() &&
+            this.matchRules.phase === 'serve_ready' &&
+            this.matchRules.shotNumberInRally === 0);
+        const targetSignX =
+          this.isCompetitiveMode() && this.matchRules.expectedServeTargetSignX
+            ? this.matchRules.expectedServeTargetSignX
+            : actor.pos.x >= 0
+              ? -1
+              : 1;
+        return computeMobileTouchAimDirection({
+          actorPos: actor.pos,
+          cameraForwardXZ: cameraBasis.forwardXZ,
+          cameraRightXZ: cameraBasis.rightXZ,
+          virtualAimActive: Boolean(input.virtualAimActive),
+          virtualAimX: input.virtualAimX ?? 0,
+          virtualAimForward: input.virtualAimForward ?? 1,
+          moveX: input.moveX,
+          isServe,
+          serveTargetSignX: targetSignX,
+          isNorthSide: isGuest,
+        });
+      }
+    }
+
+    return this.projectMouseAim(
+      input.pointerNdcX,
+      input.pointerNdcY,
+      input.hasPointerMoved,
+    );
   }
 
   private projectMouseAim(ndcX: number, ndcY: number, hasMoved: boolean): Vec3 {
@@ -2728,12 +3179,8 @@ export class GameEngine {
 
     this.stepInputBuffer.ingestFrame(input);
     const continuousInput = this.stepInputBuffer.peekContinuous();
-    const aimDir = this.projectMouseAim(
-      continuousInput.pointerNdcX,
-      continuousInput.pointerNdcY,
-      continuousInput.hasPointerMoved,
-    );
     const cameraBasis = this.cameraController.getBasisXZ();
+    const aimDir = this.resolveActiveAimDirection(continuousInput, cameraBasis);
 
     const activePhysics = this.getActivePhysicsConfig();
     const fixedDt = activePhysics.fixedDt;
@@ -4631,6 +5078,12 @@ export class GameEngine {
     this.stopOnlineHostKeepAlive();
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('orientationchange', this.handleResize);
+    window.visualViewport?.removeEventListener('resize', this.handleResize);
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
     this.inputManager.dispose();
     this.soundEngine.dispose();
     this.playerRenderer.setCustomCharacterAsset(null);

@@ -45,6 +45,8 @@ export interface VsSplashContext {
 export interface VsLoadingSplashProps {
   context: VsSplashContext;
   modalOpen?: boolean;
+  /** 对局双方真实 3D 模型与球拍是否已在主引擎挂载就绪（默认 true 兼容无引擎测试） */
+  assetsReady?: boolean;
   onFinish: () => void;
 }
 
@@ -94,6 +96,7 @@ const WALKOUT_DURATION_MS = 2700;
 export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
   context,
   modalOpen = false,
+  assetsReady = true,
   onFinish,
 }) => {
   const pChar = getCharacterProfile(context.playerCharId);
@@ -107,10 +110,22 @@ export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
 
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const [webglActive, setWebglActive] = useState(true);
+  const [exitRequested, setExitRequested] = useState(false);
+  const finishedOnceRef = useRef(false);
+
+  const requestExit = (): void => {
+    setExitRequested(true);
+  };
+
+  useEffect(() => {
+    if (!exitRequested || !assetsReady || finishedOnceRef.current) return;
+    finishedOnceRef.current = true;
+    onFinish();
+  }, [assetsReady, exitRequested, onFinish]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      onFinish();
+      setExitRequested(true);
     }, WALKOUT_DURATION_MS);
 
     const handleKey = (e: KeyboardEvent): void => {
@@ -118,7 +133,7 @@ export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
       if (e.code === 'Space' || e.code === 'Enter' || e.code === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onFinish();
+        setExitRequested(true);
       }
     };
     window.addEventListener('keydown', handleKey);
@@ -126,7 +141,7 @@ export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
       window.clearTimeout(timer);
       window.removeEventListener('keydown', handleKey);
     };
-  }, [modalOpen, onFinish]);
+  }, [modalOpen]);
 
   // 实时 3D 球员通道跑步进场场景
   useEffect(() => {
@@ -145,7 +160,14 @@ export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
     }
 
     const theme = TUNNEL_ACCENT_BY_ARENA[context.arenaId];
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    const isMobileCap =
+      typeof window !== 'undefined' &&
+      ((typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches) ||
+        window.innerWidth <= 900);
+    renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, isMobileCap ? 1.25 : 1.5),
+    );
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
@@ -395,14 +417,18 @@ export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
     });
 
     const syncSize = () => {
-      const w = Math.max(320, host.clientWidth || window.innerWidth);
-      const h = Math.max(240, host.clientHeight || window.innerHeight);
+      const w = Math.max(280, host.clientWidth || window.innerWidth);
+      const h = Math.max(220, host.clientHeight || window.innerHeight);
+      const aspect = w / h;
       renderer.setSize(w, h, false);
-      camera.aspect = w / h;
+      camera.aspect = aspect;
+      camera.fov =
+        aspect < 0.9 ? Math.min(60, 46 + (0.9 - aspect) * 26) : 46;
       camera.updateProjectionMatrix();
     };
     syncSize();
     window.addEventListener('resize', syncSize);
+    window.addEventListener('orientationchange', syncSize);
 
     let rafId = 0;
     let elapsed = 0;
@@ -477,6 +503,7 @@ export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
       disposed = true;
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', syncSize);
+      window.removeEventListener('orientationchange', syncSize);
       // 仅安全摘除缓存角色与球拍，不销毁缓存资源！
       if (handPaddleMount.parent) {
         handPaddleMount.parent.remove(handPaddleMount);
@@ -494,7 +521,7 @@ export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
   return (
     <div
       className="pop-vs-splash is-tunnel-walkout"
-      onClick={onFinish}
+      onClick={requestExit}
       style={
         {
           '--p1-color': pChar.palette.primaryHex,
@@ -585,7 +612,11 @@ export const VsLoadingSplash: React.FC<VsLoadingSplashProps> = ({
         <div className="pop-vs-progress-shell">
           <div className="pop-vs-progress-fill tunnel-progress-anim" />
         </div>
-        <span className="pop-vs-skip-note">点击屏幕或按 [空格键] 立即进场开球</span>
+        <span className="pop-vs-skip-note">
+          {exitRequested && !assetsReady
+            ? '正在装载选手与赛场 3D 模型，即将进场开球...'
+            : '点击屏幕或按 [空格键] 立即进场开球'}
+        </span>
       </footer>
     </div>
   );

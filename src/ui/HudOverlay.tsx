@@ -13,6 +13,7 @@ import {
   getSignaturePaddleProfile,
 } from '../config/rosterConfig';
 import { isChargeInSweetSpot } from '../config/shotConfig';
+import { VirtualHoldButton, VirtualPulseAction } from '../input/inputManager';
 import {
   ContactZone,
   FeedMode,
@@ -31,6 +32,7 @@ import {
   createInitialCommentaryState,
 } from './commentaryEngine';
 import { CutoutImg } from './cutoutImage';
+import { MobileTouchControls } from './MobileTouchControls';
 import { MatchReportView, PostMatchCeremony } from './PostMatchCeremony';
 import {
   getArenaBannerUrl,
@@ -77,6 +79,14 @@ export interface HudOverlayProps {
   onReturnToOnlineLobby?: () => void;
   onSkipCinematic?: () => void;
   onHoverSound?: () => void;
+  touchControlsActive?: boolean;
+  isMobileLandscape?: boolean;
+  onVirtualMove?: (moveX: number, moveZ: number, sprint: boolean) => void;
+  onVirtualButton?: (btn: VirtualHoldButton, down: boolean) => void;
+  onVirtualAction?: (action: VirtualPulseAction) => void;
+  onVirtualAim?: (aimX: number, aimForward?: number) => void;
+  onClearVirtualAim?: () => void;
+  onClearVirtualInputs?: () => void;
   // 兼容可选旧回调签名（局内已彻底移除换选手入口）
   onOpenCharacterSelect?: () => void;
   onSelectGameMode?: (mode: GameMode) => void;
@@ -182,9 +192,17 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   onReturnToOnlineLobby,
   onSkipCinematic,
   onHoverSound,
+  touchControlsActive = false,
+  isMobileLandscape = false,
+  onVirtualMove,
+  onVirtualButton,
+  onVirtualAction,
+  onVirtualAim,
+  onClearVirtualAim,
+  onClearVirtualInputs,
 }) => {
   const [showHints, setShowHints] = useState(false);
-  const [drillOpen, setDrillOpen] = useState(true);
+  const [drillOpen, setDrillOpen] = useState(!touchControlsActive);
   const [drillDone, setDrillDone] = useState<Record<string, boolean>>({});
   const drillResetFloorRef = useRef<number>(0);
 
@@ -419,7 +437,11 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
     commentary.rightFeed[commentary.rightFeed.length - 1];
 
   return (
-    <div className={`pop-hud-root ${labOpen ? 'lab-active' : ''}`}>
+    <div
+      className={`pop-hud-root ${labOpen ? 'lab-active' : ''} ${
+        touchControlsActive ? 'has-touch-controls' : ''
+      } ${isMobileLandscape ? 'is-mobile-landscape' : ''}`}
+    >
       {snapshot.playerFlowActive && <div className="flow-focus-vignette" />}
 
       {/* 荣誉勋章解锁悬浮吐司 */}
@@ -466,6 +488,16 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
             <PickleballSvg size={22} />
             <span>大厅</span>
           </button>
+          {touchControlsActive && (
+            <div className="hud-mobile-stamina-chip" aria-label="体力与步法稳态">
+              <div className="hmsc-bar">
+                <i style={{ width: `${staminaPct}%` }} />
+              </div>
+              <span>
+                体 {staminaPct}% · 稳 {stabilityPct}%
+              </span>
+            </div>
+          )}
         </div>
 
         {/* 正中：放大版高饱和计分板 + 紧贴正下方的双解说员左右滚动信息栏 */}
@@ -695,6 +727,9 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                     <img
                       src={COMMENTATORS.left.avatarUrl}
                       alt={COMMENTATORS.left.name}
+                      loading="eager"
+                      decoding="async"
+                      onError={handleImgLoadRetry}
                     />
                   </div>
                   <span className="hcs-name-tag left">
@@ -811,6 +846,9 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                     <img
                       src={COMMENTATORS.right.avatarUrl}
                       alt={COMMENTATORS.right.name}
+                      loading="eager"
+                      decoding="async"
+                      onError={handleImgLoadRetry}
                     />
                   </div>
                   <span className="hcs-name-tag right">
@@ -855,7 +893,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                   onClick={onManualFeed}
                   title="发球机立即发球 [R]"
                 >
-                  <span>出球 R</span>
+                  <span>{touchControlsActive ? '出球' : '出球 R'}</span>
                 </button>
                 <button
                   type="button"
@@ -863,9 +901,21 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                   onClick={onServeReady}
                   title="进入玩家发球演练 [G]"
                 >
-                  <span>发球 G</span>
+                  <span>{touchControlsActive ? '发球' : '发球 G'}</span>
                 </button>
               </>
+            )}
+
+            {touchControlsActive && (
+              <button
+                type="button"
+                className="hud-mini-circle"
+                onClick={onCycleCamera}
+                title={`切换视角（${snapshot.cameraLabel}）`}
+                aria-label="切换视角"
+              >
+                <CameraIcon size={15} />
+              </button>
             )}
 
             <button
@@ -889,7 +939,37 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
         </div>
       </header>
 
-      {/* 左下角：轻量化纯色大圆角「绝技聚能 / 冲刺体力与稳态」胶囊（下半场 100% 通透） */}
+      {/* 手机双拇指触控虚拟手柄（仅在触控模式且未暂停/未弹结算时出现，零遮挡球场） */}
+      {touchControlsActive &&
+        onVirtualMove &&
+        onVirtualButton &&
+        onVirtualAction &&
+        onVirtualAim &&
+        onClearVirtualAim &&
+        onClearVirtualInputs && (
+          <MobileTouchControls
+            visible={
+              visible &&
+              !snapshot.paused &&
+              !statsOpen &&
+              !labOpen &&
+              !(isCompetitive && m.phase === 'match_over') &&
+              snapshot.cinematic?.kind !== 'intro'
+            }
+            snapshot={snapshot}
+            isLandscape={isMobileLandscape}
+            onVirtualMove={onVirtualMove}
+            onVirtualButton={onVirtualButton}
+            onVirtualAction={onVirtualAction}
+            onVirtualAim={onVirtualAim}
+            onClearVirtualAim={onClearVirtualAim}
+            onClearAll={onClearVirtualInputs}
+            onCoachMoved={() => setCoachMoved(true)}
+          />
+        )}
+
+      {/* 左下角：桌面版轻量化纯色大圆角「绝技聚能 / 冲刺体力与稳态」胶囊（触控模式下避让左摇杆） */}
+      {!touchControlsActive && (
       <div
         className={`pop-reactor-hud ${
           snapshot.playerOverdriveArmed
@@ -1005,8 +1085,10 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           </div>
         </div>
       </div>
+      )}
 
-      {/* 右下角：轻量化可折叠出招锦囊 或 训练打卡单 */}
+      {/* 右下角：桌面版轻量化可折叠出招锦囊 或 训练打卡单（触控模式下避让右手按键） */}
+      {!touchControlsActive && (
       <div className={`pop-moveset-dock ${labOpen ? 'shift-for-lab' : ''}`}>
         {snapshot.gameMode === 'training' ? (
           <>
@@ -1098,6 +1180,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           </>
         )}
       </div>
+      )}
 
       {/* 局内实时落点技术战报 [Tab] */}
       {statsOpen && !(isCompetitive && m.phase === 'match_over') && (
@@ -1428,7 +1511,9 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                 className="hud-cinema-skip-btn"
                 onClick={onSkipCinematic}
               >
-                点击或按任意键跳过入场
+                {touchControlsActive
+                  ? '轻触跳过入场'
+                  : '点击或按任意键跳过入场'}
               </button>
             )}
           </div>
@@ -1452,13 +1537,16 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
         snapshot.cinematic?.kind !== 'intro' && (
           <div className="hud-micro-coach" role="status">
             <span className={`hud-coach-step ${coachMoved ? 'is-done' : ''}`}>
-              {coachMoved ? '✓' : '1'} 方向键跑位
+              {coachMoved ? '✓' : '1'}{' '}
+              {touchControlsActive ? '左摇杆跑位' : '方向键跑位'}
             </span>
             <span className={`hud-coach-step ${coachCharged ? 'is-done' : ''}`}>
-              {coachCharged ? '✓' : '2'} 长按左键蓄力绿区
+              {coachCharged ? '✓' : '2'}{' '}
+              {touchControlsActive ? '按住抽扣拖动瞄准' : '长按左键蓄力绿区'}
             </span>
             <span className={`hud-coach-step ${coachHit ? 'is-done' : ''}`}>
-              {coachHit ? '✓' : '3'} 松手出拍击球
+              {coachHit ? '✓' : '3'}{' '}
+              {touchControlsActive ? '绿区松手出拍' : '松手出拍击球'}
             </span>
             <button
               type="button"

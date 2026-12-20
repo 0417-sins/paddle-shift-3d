@@ -1,7 +1,6 @@
 import React, { useEffect } from 'react';
 import { CareerProfile } from '../career/careerSystem';
-import { CutoutImg } from './cutoutImage';
-import { UI_TEXTURES } from './uiTextureAssets';
+import { handleImgLoadRetry, UI_TEXTURES } from './uiTextureAssets';
 import { GearIcon, VolumeIcon } from './UiIcons';
 
 export interface TitleScreenProps {
@@ -89,95 +88,27 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       </div>
 
       <main className="title-minimal-center">
-        <div className="title-emblem-wrap" aria-hidden="true">
-          <CutoutImg
-            src={UI_TEXTURES.titleEmblem}
-            alt=""
-            className="title-emblem-img"
-          />
-        </div>
-
-        <h1 className="title-minimal-logo is-sculpted-v7" data-text="破界匹克球">
-          <span className="title-v7-sr-only">破界匹克球</span>
-          <svg
-            className="title-v7-svg-lockup"
-            viewBox="0 0 640 162"
-            role="img"
-            aria-label="破界匹克球"
+        <h1
+          className="title-minimal-logo is-sculpted-v7 is-master-lockup-heading"
+          data-text="破界匹克球"
+        >
+          <span className="title-v7-sr-only title-v7-svg-lockup">
+            破界匹克球
+          </span>
+          <span
+            className="title-emblem-wrap is-master-logo-lockup"
+            aria-hidden="true"
           >
-            <defs>
-              <linearGradient id="v7LogoFill" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#FFFDF2" />
-                <stop offset="46%" stopColor="#FFF0A8" />
-                <stop offset="76%" stopColor="#FFC83D" />
-                <stop offset="100%" stopColor="#FF8A1F" />
-              </linearGradient>
-              <linearGradient id="v7LogoGloss" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.92" />
-                <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
-              </linearGradient>
-              <linearGradient id="v7Swoosh" x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" stopColor="#00D2FF" stopOpacity="0" />
-                <stop offset="28%" stopColor="#00D2FF" stopOpacity="0.95" />
-                <stop offset="72%" stopColor="#FFE156" stopOpacity="0.95" />
-                <stop offset="100%" stopColor="#FF6B24" stopOpacity="0" />
-              </linearGradient>
-              <clipPath id="v7LogoTopHalf">
-                <rect x="0" y="0" width="640" height="72" />
-              </clipPath>
-            </defs>
-
-            {/* 底部流光动感彩带 */}
-            <path
-              d="M94 134 Q320 156 546 130 Q320 144 94 134 Z"
-              fill="url(#v7Swoosh)"
+            <img
+              src={UI_TEXTURES.titleEmblem}
+              alt=""
+              loading="eager"
+              decoding="async"
+              fetchPriority="high"
+              onError={handleImgLoadRetry}
+              className="title-emblem-img is-master-logo-img"
             />
-
-            {/* 立体深宝蓝物理厚底挤出层 */}
-            <g
-              fontFamily="ResourceHanRoundedCN, PingFang SC, Microsoft YaHei UI, sans-serif"
-              fontWeight="900"
-              fontSize="104"
-              textAnchor="middle"
-              strokeLinejoin="round"
-              strokeLinecap="round"
-            >
-              <g transform="translate(0, 12)" fill="#0D2F7A" stroke="#0D2F7A" strokeWidth="26">
-                <text x="112" y="110" transform="rotate(-4 112 110)">破</text>
-                <text x="216" y="106" transform="rotate(2.5 216 106)">界</text>
-                <text x="320" y="104" transform="rotate(-2 320 104)">匹</text>
-                <text x="424" y="106" transform="rotate(2.5 424 106)">克</text>
-                <text x="528" y="110" transform="rotate(-3.5 528 110)">球</text>
-              </g>
-
-              {/* 厚实奶油白 Q 萌贴纸外轮廓 */}
-              <g transform="translate(0, 2)" fill="#FFFFFF" stroke="#FFFFFF" strokeWidth="24">
-                <text x="112" y="110" transform="rotate(-4 112 110)">破</text>
-                <text x="216" y="106" transform="rotate(2.5 216 106)">界</text>
-                <text x="320" y="104" transform="rotate(-2 320 104)">匹</text>
-                <text x="424" y="106" transform="rotate(2.5 424 106)">克</text>
-                <text x="528" y="110" transform="rotate(-3.5 528 110)">球</text>
-              </g>
-
-              {/* 钴蓝内描边 + 暖阳糖果光泽填充 */}
-              <g fill="url(#v7LogoFill)" stroke="#1247C6" strokeWidth="9" paintOrder="stroke fill">
-                <text x="112" y="110" transform="rotate(-4 112 110)">破</text>
-                <text x="216" y="106" transform="rotate(2.5 216 106)">界</text>
-                <text x="320" y="104" transform="rotate(-2 320 104)">匹</text>
-                <text x="424" y="106" transform="rotate(2.5 424 106)">克</text>
-                <text x="528" y="110" transform="rotate(-3.5 528 110)">球</text>
-              </g>
-
-              {/* 上半截果冻高光反光层 */}
-              <g fill="url(#v7LogoGloss)" clipPath="url(#v7LogoTopHalf)">
-                <text x="112" y="110" transform="rotate(-4 112 110)">破</text>
-                <text x="216" y="106" transform="rotate(2.5 216 106)">界</text>
-                <text x="320" y="104" transform="rotate(-2 320 104)">匹</text>
-                <text x="424" y="106" transform="rotate(2.5 424 106)">克</text>
-                <text x="528" y="110" transform="rotate(-3.5 528 110)">球</text>
-              </g>
-            </g>
-          </svg>
+          </span>
         </h1>
 
         <button
